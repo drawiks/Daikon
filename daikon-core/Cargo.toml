@@ -9,5 +9,6 @@ license.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 ahash.workspace = true
+ordered-float.workspace = true
 tracing.workspace = true
 thiserror.workspace = true

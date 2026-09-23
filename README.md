@@ -2,13 +2,32 @@
 
 High-performance Redis-compatible in-memory key-value store written in Rust.
 
-## Status (Phase 1 — Core Engine)
+## Status (Phase 2 — Data Types)
 
 - RESP2 protocol: parser + encoder, inline commands, pipelining
 - Sharded concurrent storage (DashMap) with lazy + active expiration
-- Commands: `PING`, `ECHO`, `SET` (NX/XX/EX/PX/KEEPTTL), `GET`, `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, `TYPE`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
-- jemalloc, tokio multi-threaded runtime
+- Strict typing: `WRONGTYPE` on cross-type access, empty-container keys auto-removed
+- Strings: `PING`, `ECHO`, `SET` (NX/XX/EX/PX/KEEPTTL), `GET`, `STRLEN`, `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, `TYPE`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
+- Lists: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LTRIM`, `LPOS`, `LMOVE`, `RPOPLPUSH`
+- Hashes: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HEXISTS`, `HLEN`, `HGETALL`, `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`, `HINCRBYFLOAT`
+- Sets: `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SRANDMEMBER`, `SPOP`, `SUNION`, `SINTER`, `SDIFF`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`
+- Sorted sets: `ZADD` (NX/XX/GT/LT/CH/INCR), `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZCARD`, `ZREM`, `ZINCRBY`, `ZPOPMIN`, `ZPOPMAX`, `ZCOUNT`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`
+- Bitmaps: `SETBIT`, `GETBIT`, `BITCOUNT` (BYTE/BIT), `BITOP`, `BITPOS` (BYTE/BIT)
+- Streams (minimal): `XADD` (explicit/`*`/`ms-*` IDs, MAXLEN/MINID), `XLEN`, `XRANGE`, `XREVRANGE`, `XREAD` (non-blocking, COUNT), `XDEL`, `XTRIM`
+- jemalloc, tokio multi-threaded runtime, mold linker
 - Docker image (distroless), CI
+
+## Benchmarks (valkey-benchmark, 20 conns, no pipeline, release)
+
+| Command | rps |
+|---|---|
+| SET / GET | ~122K / ~128K |
+| LPUSH / RPUSH / LPOP | ~141K / ~148K / ~142K |
+| HSET | ~154K |
+| SADD / SPOP | ~155K / ~146K |
+| ZADD | ~150K |
+| LRANGE_100 / _500 | ~79K / ~25K |
+| SET/GET pipelined (Python client) | ~1.2M / ~1.1M |
 
 ## Run
 
@@ -40,8 +59,8 @@ printf 'SET key value\r\nGET key\r\n' | nc localhost 6379
 
 ## Roadmap
 
-1. ~~Core engine: strings + TTL~~ (in progress)
-2. Data types: lists, sets, hashes, sorted sets, streams
+1. ~~Core engine: strings + TTL~~ (done)
+2. ~~Data types: lists, sets, hashes, sorted sets, streams~~ (done; deferred: blocking ops, consumer groups, ZUNIONSTORE/ZINTERSTORE, ZRANDMEMBER, geospatial, SCAN family)
 3. Persistence: forkless RDB snapshots + AOF with fsync policies
 4. Pub/Sub, transactions (MULTI/EXEC), Lua
 5. TLS, ACL, eviction policies, cluster mode

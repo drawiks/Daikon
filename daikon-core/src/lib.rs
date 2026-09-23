@@ -3,21 +3,88 @@
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use std::collections::BinaryHeap;
+use ordered_float::OrderedFloat;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Stored value. Only string types for Phase 1; enum is the extension point
-/// for List/Set/Hash/ZSet/Stream.
+/// Stored value. String types are inline; containers grow in Phase 2 steps.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Str(Bytes),
     Int(i64),
+    List(VecDeque<Bytes>),
+    Set(HashSet<Bytes>),
+    Hash(HashMap<Bytes, Bytes>),
+    ZSet(ZSet),
+    Stream(Stream),
+}
+
+/// Sorted set: member -> score for O(1) score lookup plus an ordered index
+/// for range/rank operations. NaN scores are rejected at the command layer
+/// (Redis errors on NaN), so OrderedFloat is total here.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZSet {
+    pub scores: HashMap<Bytes, f64>,
+    pub order: BTreeMap<(OrderedFloat<f64>, Bytes), ()>,
+}
+
+impl ZSet {
+    /// Insert or update. Returns true if the member is new.
+    fn insert(&mut self, member: Bytes, score: f64) -> bool {
+        if let Some(old) = self.scores.insert(member.clone(), score) {
+            if old != score {
+                self.order.remove(&(OrderedFloat(old), member.clone()));
+                self.order.insert((OrderedFloat(score), member), ());
+            }
+            false
+        } else {
+            self.order.insert((OrderedFloat(score), member), ());
+            true
+        }
+    }
+
+    fn remove(&mut self, member: &[u8]) -> bool {
+        if let Some(old) = self.scores.remove(member) {
+            self.order
+                .remove(&(OrderedFloat(old), Bytes::copy_from_slice(member)));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Stream entry id (ms, seq) and field list.
+pub type StreamId = (u64, u64);
+pub type StreamFields = Vec<(Bytes, Bytes)>;
+pub type StreamEntry = (StreamId, StreamFields);
+
+/// Stream: entry-id -> field list. Minimal Phase 2g surface;
+/// consumer groups arrive in Phase 4.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stream {
+    pub entries: BTreeMap<StreamId, StreamFields>,
+    pub last_id: StreamId,
+}
+
+/// Inclusive/exclusive score bound for ZRANGEBYSCORE/ZCOUNT.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoreBound {
+    pub val: f64,
+    pub exclusive: bool,
 }
 
 impl Value {
     pub fn type_name(&self) -> &'static str {
-        "string"
+        match self {
+            Value::Str(_) | Value::Int(_) => "string",
+            Value::List(_) => "list",
+            Value::Set(_) => "set",
+            Value::Hash(_) => "hash",
+            Value::ZSet(_) => "zset",
+            Value::Stream(_) => "stream",
+        }
     }
 
     /// Integer value if the entry holds one, for GET/INCR semantics.
@@ -25,14 +92,22 @@ impl Value {
         match self {
             Value::Int(n) => Some(*n),
             Value::Str(b) => std::str::from_utf8(b).ok()?.trim().parse().ok(),
+            _ => None,
         }
     }
 
-    pub fn as_bytes(&self) -> Bytes {
+    /// Raw bytes for string-kind values; None for containers (WRONGTYPE).
+    pub fn as_bytes(&self) -> Option<Bytes> {
         match self {
-            Value::Str(b) => b.clone(),
-            Value::Int(n) => Bytes::from(n.to_string().into_bytes()),
+            Value::Str(b) => Some(b.clone()),
+            Value::Int(n) => Some(Bytes::from(n.to_string().into_bytes())),
+            _ => None,
         }
+    }
+
+    /// True for Str/Int (string-kind commands accept both).
+    pub fn is_string(&self) -> bool {
+        matches!(self, Value::Str(_) | Value::Int(_))
     }
 }
 
@@ -49,15 +124,201 @@ impl Entry {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DbError {
     #[error("ERR value is not an integer or out of range")]
     NotInt,
+    #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
+    WrongType,
+    #[error("ERR index out of range")]
+    OutOfRange,
+    #[error("ERR no such key")]
+    NoSuchKey,
+    #[error("ERR value is not a valid float")]
+    NotFloat,
+    #[error("ERR bit offset is not an integer or out of range")]
+    BitOffset,
+    #[error("{0}")]
+    StreamMsg(&'static str),
 }
 
 pub type DbResult<T> = Result<T, DbError>;
 
-/// Min-heap node: earliest deadline first. Reverse so Instant orders ascending.
+/// Format float Redis-style (shortest round-trip).
+/// ponytail: f64::to_string matches Redis %.17Lg except exponent notation
+/// (1e21 vs 1e+21) — verify against valkey differentially later.
+pub fn format_float(f: f64) -> String {
+    f.to_string()
+}
+
+/// Set operation selector for SUNION/SINTER/SDIFF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Inter,
+    Diff,
+}
+
+/// Tiny xorshift RNG for SRANDMEMBER/SPOP sampling (quality irrelevant here).
+/// ponytail: no `rand` dependency for uniform sampling; switch if crypto needed (never here).
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E3779B97F4A7C15);
+        Self(seed | 1) // zero state would freeze
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    /// Uniform value in [0, n). n must be > 0.
+    fn below(&mut self, n: usize) -> usize {
+        debug_assert!(n > 0);
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// ZADD option flags.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ZAddOpts {
+    pub nx: bool,
+    pub xx: bool,
+    pub gt: bool,
+    pub lt: bool,
+    pub ch: bool,
+    pub incr: bool,
+}
+
+/// ZADD outcome: plain/CH count, or the new score for INCR.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZAddOut {
+    Count(usize),
+    Score(f64),
+}
+/// BITOP selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitOp {
+    And,
+    Or,
+    Xor,
+    Not,
+}
+
+/// Redis bit order: bit 0 = MSB of byte 0.
+fn get_bit_at(buf: &[u8], offset: u64) -> bool {
+    let i = (offset / 8) as usize;
+    if i >= buf.len() {
+        return false;
+    }
+    buf[i] & (0x80 >> (offset % 8)) != 0
+}
+
+fn set_bit_at(buf: &mut [u8], offset: u64, on: bool) {
+    let i = (offset / 8) as usize;
+    if on {
+        buf[i] |= 0x80 >> (offset % 8);
+    } else {
+        buf[i] &= !(0x80 >> (offset % 8));
+    }
+}
+
+/// Normalize a possibly-negative bound against length (LRANGE-style clamp).
+fn norm_bound(idx: i64, total: i64) -> i64 {
+    if idx < 0 {
+        (total + idx).max(0)
+    } else {
+        idx
+    }
+}
+/// XADD ID argument: explicit, ms with auto-seq, or fully auto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewId {
+    Exact(u64, u64),
+    MsTime(u64),
+    Auto,
+}
+
+/// XADD trim option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamTrim {
+    MaxLen(u64),
+    MinId(u64, u64),
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Resolve an XADD ID against the stream top (None for new streams).
+fn resolve_id(id: NewId, top: Option<(u64, u64)>) -> DbResult<(u64, u64)> {
+    let new_id = match (id, top) {
+        (NewId::Exact(0, 0), _) => {
+            return Err(DbError::StreamMsg(
+                "The ID specified in XADD must be greater than 0-0",
+            ));
+        }
+        (NewId::Exact(ms, seq), _) => (ms, seq),
+        (NewId::MsTime(ms), None) => (ms, 0),
+        (NewId::MsTime(ms), Some((tms, tseq))) => {
+            if ms > tms {
+                (ms, 0)
+            } else if ms == tms {
+                (ms, tseq + 1)
+            } else {
+                return Err(DbError::StreamMsg(
+                    "The ID specified in XADD is equal or smaller than the target stream top item",
+                ));
+            }
+        }
+        (NewId::Auto, top) => {
+            let now = now_ms();
+            match top {
+                Some((tms, tseq)) if now <= tms => (tms, tseq + 1),
+                _ => (now, 0),
+            }
+        }
+    };
+    if let Some(t) = top {
+        if new_id <= t {
+            return Err(DbError::StreamMsg(
+                "The ID specified in XADD is equal or smaller than the target stream top item",
+            ));
+        }
+    }
+    Ok(new_id)
+}
+
+/// Apply MAXLEN/MINID trim after insert.
+fn apply_trim(s: &mut Stream, trim: Option<StreamTrim>) {
+    match trim {
+        None => {}
+        Some(StreamTrim::MaxLen(n)) => {
+            while s.entries.len() as u64 > n {
+                if s.entries.pop_first().is_none() {
+                    break;
+                }
+            }
+        }
+        Some(StreamTrim::MinId(ms, seq)) => {
+            while s.entries.keys().next().is_some_and(|k| *k < (ms, seq)) {
+                s.entries.pop_first();
+            }
+        }
+    }
+}
 type ExpiryHeap = BinaryHeap<std::cmp::Reverse<(Instant, Bytes)>>;
 
 /// Set-behavior flags (SET NX/XX + TTL variants).
@@ -207,13 +468,24 @@ impl Db {
         }
     }
 
-    /// INCR/DECR family: delta may be negative. Errors on non-int value (Redis WRONGTYPE-like ERR).
+    /// INCR/DECR family: delta may be negative. String-kind values only:
+    /// containers -> WrongType, non-numeric strings -> NotInt.
     /// TTL is preserved (Redis semantics).
     pub fn incr_by(&self, key: &[u8], delta: i64) -> DbResult<i64> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
         let new = match self.map.get(&key) {
-            Some(e) => e.value.as_int().ok_or(DbError::NotInt)? + delta,
+            Some(e) => match &e.value {
+                Value::Int(n) => n + delta,
+                Value::Str(b) => {
+                    let cur: i64 = std::str::from_utf8(b)
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                        .ok_or(DbError::NotInt)?;
+                    cur + delta
+                }
+                _ => return Err(DbError::WrongType),
+            },
             None => delta,
         };
         match self.map.entry(key) {
@@ -234,6 +506,1469 @@ impl Db {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
         self.map.get(&key).map(|e| e.value.type_name())
+    }
+
+    // ---------- Lists ----------
+
+    /// Push values to head (left) or tail (right). LPUSH arg order is preserved:
+    /// LPUSH k a b c -> [c, b, a]. Creates the list. Returns new length.
+    pub fn push_list(&self, key: Bytes, vals: Vec<Bytes>, left: bool) -> DbResult<usize> {
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let mut q = VecDeque::with_capacity(vals.len());
+                if left {
+                    for x in vals {
+                        q.push_front(x);
+                    }
+                } else {
+                    q.extend(vals);
+                }
+                let len = q.len();
+                v.insert(Entry {
+                    value: Value::List(q),
+                    expires_at: None,
+                });
+                Ok(len)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::List(q) => {
+                    if left {
+                        for x in vals {
+                            q.push_front(x);
+                        }
+                    } else {
+                        q.extend(vals);
+                    }
+                    Ok(q.len())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// Pop up to `count` elements. Missing key -> Ok(None).
+    /// Emptied list -> key removed. TTL preserved.
+    pub fn pop_list(&self, key: &[u8], left: bool, count: usize) -> DbResult<Option<Vec<Bytes>>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(None),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => {
+                let out = match &mut o.get_mut().value {
+                    Value::List(q) => {
+                        let mut out = Vec::with_capacity(count.min(q.len()));
+                        for _ in 0..count {
+                            match if left { q.pop_front() } else { q.pop_back() } {
+                                Some(x) => out.push(x),
+                                None => break,
+                            }
+                        }
+                        out
+                    }
+                    _ => return Err(DbError::WrongType),
+                };
+                if matches!(&o.get().value, Value::List(q) if q.is_empty()) {
+                    o.remove();
+                }
+                Ok(Some(out))
+            }
+        }
+    }
+
+    pub fn llen(&self, key: &[u8]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(0),
+            Some(e) => match &e.value {
+                Value::List(q) => Ok(q.len()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// LRANGE semantics: negative indices count from tail, stop is inclusive,
+    /// out-of-range clamps to empty. Missing key -> empty.
+    pub fn lrange(&self, key: &[u8], start: i64, stop: i64) -> DbResult<Vec<Bytes>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::List(q) => {
+                    let n = q.len() as i64;
+                    if n == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let s = if start < 0 { (n + start).max(0) } else { start };
+                    let e = if stop < 0 { n + stop } else { stop.min(n - 1) };
+                    if s > e || s >= n {
+                        return Ok(Vec::new());
+                    }
+                    Ok(q.range(s as usize..=(e.min(n - 1) as usize))
+                        .cloned()
+                        .collect())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn lindex(&self, key: &[u8], idx: i64) -> DbResult<Option<Bytes>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::List(q) => {
+                    let n = q.len() as i64;
+                    let i = if idx < 0 { n + idx } else { idx };
+                    if i < 0 || i >= n {
+                        Ok(None)
+                    } else {
+                        Ok(Some(q[i as usize].clone()))
+                    }
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn lset(&self, key: &[u8], idx: i64, val: Bytes) -> DbResult<()> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Err(DbError::NoSuchKey),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::List(q) => {
+                    let n = q.len() as i64;
+                    let i = if idx < 0 { n + idx } else { idx };
+                    if i < 0 || i >= n {
+                        return Err(DbError::OutOfRange);
+                    }
+                    q[i as usize] = val;
+                    Ok(())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// LTRIM keeps [start, stop] (same normalization as LRANGE).
+    /// Empty result or missing key -> key removed / no-op.
+    pub fn ltrim(&self, key: &[u8], start: i64, stop: i64) -> DbResult<()> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(()),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::List(q) => {
+                    let n = q.len() as i64;
+                    let s = if start < 0 {
+                        (n + start).max(0)
+                    } else {
+                        start.min(n)
+                    };
+                    let e = if stop < 0 { n + stop } else { stop.min(n - 1) };
+                    if s > e || s >= n {
+                        o.remove();
+                    } else {
+                        let (s, e) = (s as usize, e.min(n - 1) as usize);
+                        q.drain(..s);
+                        q.truncate(e - s + 1);
+                    }
+                    Ok(())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// LPOS: matching 0-based indices from head. rank>0 scans head->tail
+    /// skipping rank-1 matches; rank<0 scans tail->head. rank==0 is an error.
+    /// maxlen=0 means unlimited. count=None -> at most 1 match.
+    pub fn lpos(
+        &self,
+        key: &[u8],
+        elem: &[u8],
+        rank: i64,
+        count: Option<usize>,
+        maxlen: usize,
+    ) -> DbResult<Vec<i64>> {
+        if rank == 0 {
+            return Err(DbError::OutOfRange); // mapped to RANK error at command layer
+        }
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        let Some(e) = self.map.get(&key) else {
+            return Ok(Vec::new());
+        };
+        let Value::List(q) = &e.value else {
+            return Err(DbError::WrongType);
+        };
+        let want = match count {
+            None => 1,
+            Some(0) => usize::MAX, // COUNT 0 = all matches (Redis semantics)
+            Some(n) => n,
+        };
+        let mut out = Vec::new();
+        if rank > 0 {
+            let mut skip = (rank - 1) as usize;
+            for (checked, (i, v)) in q.iter().enumerate().enumerate() {
+                if maxlen > 0 && checked >= maxlen {
+                    break;
+                }
+                if v.as_ref() == elem {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        out.push(i as i64);
+                        if out.len() >= want {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut skip = (-rank - 1) as usize;
+            for (checked, (i, v)) in q.iter().enumerate().rev().enumerate() {
+                if maxlen > 0 && checked >= maxlen {
+                    break;
+                }
+                if v.as_ref() == elem {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        out.push(i as i64);
+                        if out.len() >= want {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// LMOVE: pop one element from src side, push to dst side.
+    /// Missing/empty src -> Ok(None). Creates dst. Same key rotates.
+    pub fn lmove(
+        &self,
+        src: &[u8],
+        dst: &[u8],
+        from_left: bool,
+        to_left: bool,
+    ) -> DbResult<Option<Bytes>> {
+        let src = Bytes::copy_from_slice(src);
+        let dst = Bytes::copy_from_slice(dst);
+        self.expire_if_needed(&src);
+        if src != dst {
+            self.expire_if_needed(&dst);
+        }
+        let elem = match self.map.entry(src.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(_) => return Ok(None),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::List(q) => {
+                    let el = if from_left {
+                        q.pop_front()
+                    } else {
+                        q.pop_back()
+                    };
+                    let empty = q.is_empty();
+                    drop(o);
+                    if empty {
+                        self.map.remove(&src);
+                    }
+                    el
+                }
+                _ => return Err(DbError::WrongType),
+            },
+        };
+        let Some(el) = elem else {
+            return Ok(None);
+        };
+        // Re-push (dst may equal src: list was shortened above, rotate works).
+        match self.map.entry(dst) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let mut q = VecDeque::with_capacity(1);
+                q.push_back(el.clone());
+                v.insert(Entry {
+                    value: Value::List(q),
+                    expires_at: None,
+                });
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::List(q) => {
+                    if to_left {
+                        q.push_front(el.clone());
+                    } else {
+                        q.push_back(el.clone());
+                    }
+                }
+                _ => return Err(DbError::WrongType),
+            },
+        }
+        Ok(Some(el))
+    }
+
+    // ---------- Hashes ----------
+
+    /// HSET key field value [field value ...]. Returns number of NEW fields.
+    /// Creates the hash. TTL preserved.
+    pub fn hset(&self, key: Bytes, pairs: Vec<(Bytes, Bytes)>) -> DbResult<usize> {
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let mut m = HashMap::with_capacity(pairs.len());
+                let mut added = 0;
+                for (f, val) in pairs {
+                    if m.insert(f, val).is_none() {
+                        added += 1;
+                    }
+                }
+                v.insert(Entry {
+                    value: Value::Hash(m),
+                    expires_at: None,
+                });
+                Ok(added)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Hash(m) => {
+                    let mut added = 0;
+                    for (f, val) in pairs {
+                        if m.insert(f, val).is_none() {
+                            added += 1;
+                        }
+                    }
+                    Ok(added)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn hget(&self, key: &[u8], field: &[u8]) -> DbResult<Option<Bytes>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::Hash(m) => Ok(m.get(field).cloned()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn hmget(&self, key: &[u8], fields: &[Bytes]) -> DbResult<Vec<Option<Bytes>>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(fields.iter().map(|_| None).collect()),
+            Some(e) => match &e.value {
+                Value::Hash(m) => Ok(fields.iter().map(|f| m.get(f).cloned()).collect()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// HDEL key field [field ...]. Returns number of DELETED fields.
+    /// Emptied hash -> key removed.
+    pub fn hdel(&self, key: &[u8], fields: &[Bytes]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Hash(m) => {
+                    let mut n = 0;
+                    for f in fields {
+                        if m.remove(f).is_some() {
+                            n += 1;
+                        }
+                    }
+                    if m.is_empty() {
+                        o.remove();
+                    }
+                    Ok(n)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn hexists(&self, key: &[u8], field: &[u8]) -> DbResult<bool> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(false),
+            Some(e) => match &e.value {
+                Value::Hash(m) => Ok(m.contains_key(field)),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn hlen(&self, key: &[u8]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(0),
+            Some(e) => match &e.value {
+                Value::Hash(m) => Ok(m.len()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// HGETALL as flat field,value pairs (order unspecified, like Redis HashMap encoding).
+    pub fn hgetall(&self, key: &[u8]) -> DbResult<Vec<(Bytes, Bytes)>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::Hash(m) => Ok(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// HINCRBY: missing hash/field treated as 0. Non-numeric field -> NotInt.
+    pub fn hincrby(&self, key: &[u8], field: &[u8], delta: i64) -> DbResult<i64> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        let new = match self.map.get(&key) {
+            Some(e) => match &e.value {
+                Value::Hash(m) => match m.get(field) {
+                    Some(v) => {
+                        let cur: i64 = std::str::from_utf8(v)
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                            .ok_or(DbError::NotInt)?;
+                        cur + delta
+                    }
+                    None => delta,
+                },
+                _ => return Err(DbError::WrongType),
+            },
+            None => delta,
+        };
+        let val = Bytes::from(new.to_string().into_bytes());
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(Entry {
+                    value: Value::Hash(HashMap::from([(Bytes::copy_from_slice(field), val)])),
+                    expires_at: None,
+                });
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Hash(m) => {
+                    m.insert(Bytes::copy_from_slice(field), val);
+                }
+                _ => return Err(DbError::WrongType),
+            },
+        }
+        Ok(new)
+    }
+
+    /// HINCRBYFLOAT: same but f64; result formatted Redis-style.
+    pub fn hincrbyfloat(&self, key: &[u8], field: &[u8], delta: f64) -> DbResult<Bytes> {
+        if !delta.is_finite() {
+            return Err(DbError::NotInt);
+        }
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        let new = match self.map.get(&key) {
+            Some(e) => match &e.value {
+                Value::Hash(m) => match m.get(field) {
+                    Some(v) => {
+                        let cur: f64 = std::str::from_utf8(v)
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                            .ok_or(DbError::NotInt)?;
+                        cur + delta
+                    }
+                    None => delta,
+                },
+                _ => return Err(DbError::WrongType),
+            },
+            None => delta,
+        };
+        let val = Bytes::from(format_float(new).into_bytes());
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(Entry {
+                    value: Value::Hash(HashMap::from([(
+                        Bytes::copy_from_slice(field),
+                        val.clone(),
+                    )])),
+                    expires_at: None,
+                });
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Hash(m) => {
+                    m.insert(Bytes::copy_from_slice(field), val.clone());
+                }
+                _ => return Err(DbError::WrongType),
+            },
+        }
+        Ok(val)
+    }
+
+    /// HSETNX: set field only if it doesn't exist. Returns 1 if set, 0 if not.
+    pub fn hsetnx(&self, key: Bytes, field: Bytes, val: Bytes) -> DbResult<bool> {
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(Entry {
+                    value: Value::Hash(HashMap::from([(field, val)])),
+                    expires_at: None,
+                });
+                Ok(true)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Hash(m) => match m.entry(field) {
+                    std::collections::hash_map::Entry::Occupied(_) => Ok(false),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(val);
+                        Ok(true)
+                    }
+                },
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    // ---------- Sets ----------
+
+    /// SADD key member [member ...]. Returns number of NEW members.
+    pub fn sadd(&self, key: Bytes, members: Vec<Bytes>) -> DbResult<usize> {
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let mut s = HashSet::with_capacity(members.len());
+                let mut added = 0;
+                for m in members {
+                    if s.insert(m) {
+                        added += 1;
+                    }
+                }
+                v.insert(Entry {
+                    value: Value::Set(s),
+                    expires_at: None,
+                });
+                Ok(added)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Set(s) => {
+                    let mut added = 0;
+                    for m in members {
+                        if s.insert(m) {
+                            added += 1;
+                        }
+                    }
+                    Ok(added)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// SREM key member [member ...]. Returns number of REMOVED members.
+    /// Emptied set -> key removed.
+    pub fn srem(&self, key: &[u8], members: &[Bytes]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Set(s) => {
+                    let mut n = 0;
+                    for m in members {
+                        if s.remove(m) {
+                            n += 1;
+                        }
+                    }
+                    if s.is_empty() {
+                        o.remove();
+                    }
+                    Ok(n)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn smembers(&self, key: &[u8]) -> DbResult<Vec<Bytes>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::Set(s) => Ok(s.iter().cloned().collect()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn sismember(&self, key: &[u8], member: &[u8]) -> DbResult<bool> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(false),
+            Some(e) => match &e.value {
+                Value::Set(s) => Ok(s.contains(member)),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn scard(&self, key: &[u8]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(0),
+            Some(e) => match &e.value {
+                Value::Set(s) => Ok(s.len()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// Fetch a set's members as a Vec (snapshot) or WrongType.
+    fn set_snapshot(&self, key: &Bytes) -> DbResult<Option<Vec<Bytes>>> {
+        match self.map.get(key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::Set(s) => Ok(Some(s.iter().cloned().collect())),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// SRANDMEMBER count semantics. Positive count -> distinct members (up to
+    /// size); negative -> with replacement; None -> single random or None.
+    pub fn srandmember(&self, key: &[u8], count: Option<i64>) -> DbResult<Vec<Option<Bytes>>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        let Some(members) = self.set_snapshot(&key)? else {
+            return Ok(Vec::new());
+        };
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rng = XorShift64::new();
+        match count {
+            None => Ok(vec![members.get(rng.below(members.len())).cloned()]),
+            Some(c) if c >= 0 => {
+                // distinct: partial Fisher-Yates via index sampling
+                let mut idx: Vec<usize> = (0..members.len()).collect();
+                let take = (c as usize).min(idx.len());
+                for i in 0..take {
+                    let j = i + rng.below(idx.len() - i);
+                    idx.swap(i, j);
+                }
+                Ok(idx[..take]
+                    .iter()
+                    .map(|&i| Some(members[i].clone()))
+                    .collect())
+            }
+            Some(c) => Ok((0..(-c) as usize)
+                .map(|_| Some(members[rng.below(members.len())].clone()))
+                .collect()),
+        }
+    }
+
+    /// SPOP count semantics. Missing -> Ok(None). Emptied -> key removed.
+    pub fn spop(&self, key: &[u8], count: usize) -> DbResult<Option<Vec<Bytes>>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(None),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Set(s) => {
+                    let mut rng = XorShift64::new();
+                    let mut members: Vec<Bytes> = s.iter().cloned().collect();
+                    let take = count.min(members.len());
+                    for i in 0..take {
+                        let j = i + rng.below(members.len() - i);
+                        members.swap(i, j);
+                    }
+                    let out: Vec<Bytes> = members.drain(..take).collect();
+                    for m in &out {
+                        s.remove(m);
+                    }
+                    if s.is_empty() {
+                        o.remove();
+                    }
+                    Ok(Some(out))
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// SUNION/SINTER/SDIFF over existing keys (missing = empty set).
+    /// Any existing non-set key -> WrongType.
+    pub fn set_op(&self, keys: &[Bytes], op: SetOp) -> DbResult<HashSet<Bytes>> {
+        let mut acc: Option<HashSet<Bytes>> = None;
+        for k in keys {
+            self.expire_if_needed(k);
+            let Some(members) = self.set_snapshot(k)? else {
+                if matches!(op, SetOp::Inter) {
+                    return Ok(HashSet::new()); // intersect with missing = empty
+                }
+                continue;
+            };
+            let set: HashSet<Bytes> = members.into_iter().collect();
+            acc = Some(match (acc, op) {
+                (None, SetOp::Diff) => set, // first key seeds diff
+                (None, _) => set,
+                (Some(a), SetOp::Union) => a.union(&set).cloned().collect(),
+                (Some(a), SetOp::Inter) => a.intersection(&set).cloned().collect(),
+                (Some(a), SetOp::Diff) => a.difference(&set).cloned().collect(),
+            });
+            if matches!(op, SetOp::Inter) && acc.as_ref().is_some_and(|a| a.is_empty()) {
+                break; // early exit
+            }
+        }
+        Ok(acc.unwrap_or_default())
+    }
+
+    /// *STORE variants: overwrite dest (delete on empty result). Returns stored count.
+    pub fn set_op_store(&self, dest: Bytes, keys: &[Bytes], op: SetOp) -> DbResult<usize> {
+        let result = self.set_op(keys, op)?;
+        let n = result.len();
+        if result.is_empty() {
+            self.map.remove(&dest);
+        } else {
+            self.map.insert(
+                dest,
+                Entry {
+                    value: Value::Set(result),
+                    expires_at: None,
+                },
+            );
+        }
+        Ok(n)
+    }
+
+    // ---------- Sorted sets ----------
+
+    /// ZADD options subset: NX/XX/GT/LT/CH/INCR.
+    pub fn zadd(
+        &self,
+        key: Bytes,
+        members: Vec<(f64, Bytes)>,
+        opts: ZAddOpts,
+    ) -> DbResult<ZAddOut> {
+        for (s, _) in &members {
+            if s.is_nan() {
+                return Err(DbError::NotFloat);
+            }
+        }
+        if opts.incr && members.len() != 1 {
+            return Err(DbError::NotInt); // mapped to INCR syntax error at command layer
+        }
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                if opts.xx {
+                    return Ok(ZAddOut::Count(0));
+                }
+                let mut z = ZSet::default();
+                let mut added = 0;
+                let mut score = 0.0;
+                for (s, m) in members {
+                    // GT/LT on missing key: new members always added (Redis semantics).
+                    // INCR on missing key: score starts from 0.
+                    score = s;
+                    if z.insert(m, score) {
+                        added += 1;
+                    }
+                }
+                let out = if opts.incr {
+                    ZAddOut::Score(score)
+                } else {
+                    ZAddOut::Count(added)
+                };
+                v.insert(Entry {
+                    value: Value::ZSet(z),
+                    expires_at: None,
+                });
+                Ok(out)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::ZSet(z) => {
+                    let mut added = 0;
+                    let mut changed = 0;
+                    let mut score = 0.0;
+                    for (s, m) in members {
+                        let cur = z.scores.get(&m).copied();
+                        // NX/XX/GT/LT guards
+                        if opts.nx && cur.is_some() {
+                            continue;
+                        }
+                        if opts.xx && cur.is_none() {
+                            continue;
+                        }
+                        if opts.incr {
+                            score = cur.unwrap_or(0.0) + s;
+                            if z.insert(m, score) {
+                                added += 1;
+                            } else {
+                                changed += 1;
+                            }
+                            continue;
+                        }
+                        match cur {
+                            None => {
+                                z.insert(m, s);
+                                added += 1;
+                            }
+                            Some(c) => {
+                                if opts.gt && s <= c {
+                                    continue;
+                                }
+                                if opts.lt && s >= c {
+                                    continue;
+                                }
+                                if s != c {
+                                    z.insert(m, s);
+                                    changed += 1;
+                                }
+                            }
+                        }
+                    }
+                    if opts.incr {
+                        Ok(ZAddOut::Score(score))
+                    } else if opts.ch {
+                        Ok(ZAddOut::Count(added + changed))
+                    } else {
+                        Ok(ZAddOut::Count(added))
+                    }
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn zscore(&self, key: &[u8], member: &[u8]) -> DbResult<Option<f64>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::ZSet(z) => Ok(z.scores.get(member).copied()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn zmscore(&self, key: &[u8], members: &[Bytes]) -> DbResult<Vec<Option<f64>>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(members.iter().map(|_| None).collect()),
+            Some(e) => match &e.value {
+                Value::ZSet(z) => Ok(members.iter().map(|m| z.scores.get(m).copied()).collect()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// ZRANK (rev=false) / ZREVRANK. O(n) scan over the ordered index.
+    /// ponytail: BTreeMap has no order statistics; acceptable until benchmarks say otherwise.
+    pub fn zrank(&self, key: &[u8], member: &[u8], rev: bool) -> DbResult<Option<usize>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::ZSet(z) => {
+                    let score = match z.scores.get(member) {
+                        Some(s) => *s,
+                        None => return Ok(None),
+                    };
+                    let target = (OrderedFloat(score), Bytes::copy_from_slice(member));
+                    let pos = z.order.keys().position(|k| k == &target);
+                    Ok(pos.map(|p| if rev { z.order.len() - 1 - p } else { p }))
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn zcard(&self, key: &[u8]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(0),
+            Some(e) => match &e.value {
+                Value::ZSet(z) => Ok(z.scores.len()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// ZRANGE by index (stop inclusive, negatives from tail). rev = ZREVRANGE.
+    pub fn zrange(
+        &self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        rev: bool,
+    ) -> DbResult<Vec<(Bytes, f64)>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::ZSet(z) => {
+                    let n = z.order.len() as i64;
+                    if n == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let s = if start < 0 { (n + start).max(0) } else { start };
+                    let e = if stop < 0 { n + stop } else { stop.min(n - 1) };
+                    if s > e || s >= n {
+                        return Ok(Vec::new());
+                    }
+                    let e = e.min(n - 1) as usize;
+                    let s = s as usize;
+                    let iter: Box<dyn Iterator<Item = _>> = if rev {
+                        Box::new(z.order.iter().rev().skip(s).take(e - s + 1))
+                    } else {
+                        Box::new(z.order.iter().skip(s).take(e - s + 1))
+                    };
+                    // rev indices count from the tail: same normalization applies
+                    Ok(iter
+                        .map(|((sc, m), _)| (m.clone(), sc.into_inner()))
+                        .collect())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// ZRANGEBYSCORE / ZCOUNT core: members with min <= score <= max
+    /// (exclusive bounds handled by caller via next_up/next_down adjustment).
+    pub fn zrangebyscore(
+        &self,
+        key: &[u8],
+        min: ScoreBound,
+        max: ScoreBound,
+        offset: usize,
+        count: Option<usize>, // None = all
+    ) -> DbResult<Vec<(Bytes, f64)>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::ZSet(z) => {
+                    let lo = OrderedFloat(if min.exclusive {
+                        min.val.next_up()
+                    } else {
+                        min.val
+                    });
+                    let hi = OrderedFloat(if max.exclusive {
+                        max.val.next_down()
+                    } else {
+                        max.val
+                    });
+                    if lo > hi {
+                        return Ok(Vec::new());
+                    }
+                    // Range from (lo, empty) upward, stop at first score above hi.
+                    let iter = z
+                        .order
+                        .range((lo, Bytes::new())..)
+                        .take_while(|((sc, _), _)| *sc <= hi)
+                        .skip(offset);
+                    let iter: Box<dyn Iterator<Item = _>> = match count {
+                        Some(c) => Box::new(iter.take(c)),
+                        None => Box::new(iter),
+                    };
+                    Ok(iter
+                        .map(|((sc, m), _)| (m.clone(), sc.into_inner()))
+                        .collect())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn zcount(&self, key: &[u8], min: ScoreBound, max: ScoreBound) -> DbResult<usize> {
+        Ok(self.zrangebyscore(key, min, max, 0, None)?.len())
+    }
+
+    /// ZREM. Emptied zset -> key removed.
+    pub fn zrem(&self, key: &[u8], members: &[Bytes]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::ZSet(z) => {
+                    let mut n = 0;
+                    for m in members {
+                        if z.remove(m) {
+                            n += 1;
+                        }
+                    }
+                    if z.scores.is_empty() {
+                        o.remove();
+                    }
+                    Ok(n)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// ZPOPMIN/ZPOPMAX. Missing -> Ok(vec![]). Emptied -> key removed.
+    pub fn zpop(&self, key: &[u8], min: bool, count: usize) -> DbResult<Vec<(Bytes, f64)>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(Vec::new()),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::ZSet(z) => {
+                    let mut out = Vec::new();
+                    for _ in 0..count {
+                        let victim = if min {
+                            z.order.keys().next().cloned()
+                        } else {
+                            z.order.keys().next_back().cloned()
+                        };
+                        match victim {
+                            Some((sc, m)) => {
+                                z.order.remove(&(sc, m.clone()));
+                                z.scores.remove(&m);
+                                out.push((m, sc.into_inner()));
+                            }
+                            None => break,
+                        }
+                    }
+                    if z.scores.is_empty() {
+                        o.remove();
+                    }
+                    Ok(out)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    // ---------- Bitmaps (operate on string-kind values) ----------
+
+    /// Materialize string-kind value bytes for bitmap ops.
+    fn bitmap_bytes(v: &Value) -> DbResult<Vec<u8>> {
+        match v {
+            Value::Str(b) => Ok(b.to_vec()),
+            Value::Int(n) => Ok(n.to_string().into_bytes()),
+            _ => Err(DbError::WrongType),
+        }
+    }
+
+    /// SETBIT: returns previous bit. Grows the string with zeros.
+    pub fn setbit(&self, key: Bytes, offset: u64, on: bool) -> DbResult<bool> {
+        const MAX: u64 = 512 * 1024 * 1024; // Redis 512MB string limit
+        if offset / 8 >= MAX {
+            return Err(DbError::BitOffset);
+        }
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let mut buf = vec![0u8; (offset / 8 + 1) as usize];
+                set_bit_at(&mut buf, offset, on);
+                v.insert(Entry {
+                    value: Value::Str(Bytes::from(buf)),
+                    expires_at: None,
+                });
+                Ok(false)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => {
+                let mut buf = Self::bitmap_bytes(&o.get().value)?;
+                if buf.len() <= (offset / 8) as usize {
+                    buf.resize((offset / 8 + 1) as usize, 0);
+                }
+                let prev = get_bit_at(&buf, offset);
+                set_bit_at(&mut buf, offset, on);
+                o.get_mut().value = Value::Str(Bytes::from(buf));
+                Ok(prev)
+            }
+        }
+    }
+
+    pub fn getbit(&self, key: &[u8], offset: u64) -> DbResult<bool> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(false),
+            Some(e) => {
+                let buf = Self::bitmap_bytes(&e.value)?;
+                Ok(get_bit_at(&buf, offset))
+            }
+        }
+    }
+
+    /// BITCOUNT with byte (default) or bit ranges. Negative indices from the end.
+    pub fn bitcount(
+        &self,
+        key: &[u8],
+        start: Option<i64>,
+        stop: Option<i64>,
+        by_bit: bool,
+    ) -> DbResult<u64> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        let Some(e) = self.map.get(&key) else {
+            return Ok(0);
+        };
+        let buf = Self::bitmap_bytes(&e.value)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let total: i64 = if by_bit {
+            buf.len() as i64 * 8
+        } else {
+            buf.len() as i64
+        };
+        let (s, e) = match (start, stop) {
+            (None, None) => (0, total - 1),
+            (Some(s), Some(e)) => (norm_bound(s, total), norm_bound(e, total)),
+            _ => return Ok(0), // Redis requires start+stop together (arity checked upstream)
+        };
+        if s > e || s >= total {
+            return Ok(0);
+        }
+        let e = e.min(total - 1);
+        if by_bit {
+            let mut n = 0u64;
+            for i in s..=e {
+                if get_bit_at(&buf, i as u64) {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        } else {
+            Ok(buf[s as usize..=e as usize]
+                .iter()
+                .map(|b| b.count_ones() as u64)
+                .sum())
+        }
+    }
+
+    /// BITOP AND/OR/XOR/NOT. Missing inputs = empty strings.
+    /// Result length = longest input; dest always overwritten.
+    pub fn bitop(&self, op: BitOp, dest: Bytes, keys: &[Bytes]) -> DbResult<usize> {
+        let mut inputs: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+        let mut maxlen = 0;
+        for k in keys {
+            self.expire_if_needed(k);
+            match self.map.get(k) {
+                None => inputs.push(Vec::new()),
+                Some(e) => {
+                    let buf = Self::bitmap_bytes(&e.value)?;
+                    maxlen = maxlen.max(buf.len());
+                    inputs.push(buf);
+                }
+            }
+        }
+        let mut out = vec![0u8; maxlen];
+        for i in 0..maxlen {
+            let mut acc = match op {
+                BitOp::And => 0xFF,
+                BitOp::Or | BitOp::Xor => 0x00,
+                BitOp::Not => 0x00,
+            };
+            for (j, inp) in inputs.iter().enumerate() {
+                let b = if i < inp.len() { inp[i] } else { 0 };
+                match op {
+                    BitOp::And => acc &= b,
+                    BitOp::Or => acc |= b,
+                    BitOp::Xor => {
+                        if j == 0 {
+                            acc = b;
+                        } else {
+                            acc ^= b;
+                        }
+                    }
+                    BitOp::Not => {
+                        acc = !b;
+                        break; // NOT takes exactly one input (arity checked upstream)
+                    }
+                }
+            }
+            out[i] = acc;
+        }
+        let n = out.len();
+        self.map.insert(
+            dest,
+            Entry {
+                value: Value::Str(Bytes::from(out)),
+                expires_at: None,
+            },
+        );
+        Ok(n)
+    }
+
+    /// BITPOS: first bit set (bit=true) or clear (bit=false) in range.
+    /// Returns -1 when not found (for bit=false with default end, total length
+    /// is returned when the whole string is ones — Redis semantics).
+    pub fn bitpos(
+        &self,
+        key: &[u8],
+        bit: bool,
+        start: Option<i64>,
+        stop: Option<i64>,
+        by_bit: bool,
+    ) -> DbResult<i64> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        let Some(e) = self.map.get(&key) else {
+            return Ok(if bit { -1 } else { 0 });
+        };
+        let buf = Self::bitmap_bytes(&e.value)?;
+        let total: i64 = if by_bit {
+            buf.len() as i64 * 8
+        } else {
+            buf.len() as i64
+        };
+        let end_given = stop.is_some();
+        let s = norm_bound(start.unwrap_or(0), total);
+        let e = match stop {
+            Some(x) => norm_bound(x, total),
+            None => total - 1,
+        };
+        if !bit {
+            if s >= total {
+                return Ok(s); // searching 0 past the end: first zero is at start
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+        } else if buf.is_empty() || s >= total {
+            return Ok(-1);
+        }
+        let e = e.min(total - 1);
+        // convert byte range to bit range
+        let (sb, eb) = if by_bit {
+            (s.max(0), e)
+        } else {
+            (s.max(0) * 8, e * 8 + 7)
+        };
+        if sb > eb {
+            return Ok(if bit { -1 } else { s.max(0) });
+        }
+        for i in sb..=eb {
+            if get_bit_at(&buf, i as u64) == bit {
+                return Ok(i);
+            }
+        }
+        // not found in range
+        if !bit && !end_given {
+            Ok(total * if by_bit { 1 } else { 8 })
+        } else {
+            Ok(-1)
+        }
+    }
+
+    // ---------- Streams (minimal: no consumer groups, no BLOCK) ----------
+
+    /// XADD. Resolves auto IDs, enforces ordering, trims to maxlen/minid.
+    /// Returns the new entry ID.
+    pub fn xadd(
+        &self,
+        key: Bytes,
+        id: NewId,
+        fields: Vec<(Bytes, Bytes)>,
+        trim: Option<StreamTrim>,
+    ) -> DbResult<(u64, u64)> {
+        self.expire_if_needed(&key);
+        match self.map.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let mut s = Stream::default();
+                let new_id = resolve_id(id, None)?;
+                s.entries.insert(new_id, fields);
+                s.last_id = new_id;
+                apply_trim(&mut s, trim);
+                v.insert(Entry {
+                    value: Value::Stream(s),
+                    expires_at: None,
+                });
+                Ok(new_id)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Stream(s) => {
+                    let new_id = resolve_id(id, Some(s.last_id))?;
+                    s.entries.insert(new_id, fields);
+                    s.last_id = new_id;
+                    apply_trim(s, trim);
+                    Ok(new_id)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    pub fn xlen(&self, key: &[u8]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(0),
+            Some(e) => match &e.value {
+                Value::Stream(s) => Ok(s.entries.len()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// XRANGE/XREVRANGE core. Bounds inclusive. count=None means all.
+    pub fn xrange(
+        &self,
+        key: &[u8],
+        start: (u64, u64),
+        stop: (u64, u64),
+        rev: bool,
+        count: Option<usize>,
+    ) -> DbResult<Vec<StreamEntry>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::Stream(s) => {
+                    // Bounds come in user order: forward requires start<=stop,
+                    // reverse (XREVRANGE end start) requires start>=stop.
+                    let (lo, hi) = if rev {
+                        if start < stop {
+                            return Ok(Vec::new());
+                        }
+                        (stop, start)
+                    } else {
+                        if start > stop {
+                            return Ok(Vec::new());
+                        }
+                        (start, stop)
+                    };
+                    let iter = s.entries.range(lo..=hi);
+                    let iter: Box<dyn Iterator<Item = (&StreamId, &StreamFields)>> = if rev {
+                        Box::new(iter.rev())
+                    } else {
+                        Box::new(iter)
+                    };
+                    let iter: Box<dyn Iterator<Item = (&StreamId, &StreamFields)>> = match count {
+                        Some(c) => Box::new(iter.take(c)),
+                        None => Box::new(iter),
+                    };
+                    Ok(iter.map(|(id, f)| (*id, f.clone())).collect())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// XDEL: removes entries, returns removed count. Empty stream key is kept
+    /// (Redis semantics — XDEL never deletes the key).
+    pub fn xdel(&self, key: &[u8], ids: &[(u64, u64)]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get_mut(&key) {
+            None => Ok(0),
+            Some(mut e) => match &mut e.value {
+                Value::Stream(s) => {
+                    let mut n = 0;
+                    for id in ids {
+                        if s.entries.remove(id).is_some() {
+                            n += 1;
+                        }
+                    }
+                    Ok(n)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// XTRIM MAXLEN: returns trimmed count.
+    pub fn xtrim(&self, key: &[u8], maxlen: u64) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get_mut(&key) {
+            None => Ok(0),
+            Some(mut e) => match &mut e.value {
+                Value::Stream(s) => {
+                    let mut n = 0;
+                    while s.entries.len() as u64 > maxlen {
+                        if s.entries.pop_first().is_none() {
+                            break;
+                        }
+                        n += 1;
+                    }
+                    Ok(n)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// Last entry ID (for resolving `$` in XREAD).
+    pub fn xlast(&self, key: &[u8]) -> DbResult<Option<(u64, u64)>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::Stream(s) => {
+                    if s.entries.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(s.last_id))
+                    }
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// XREAD core: entries with id > after, per key. Only non-empty streams returned.
+    pub fn xread(
+        &self,
+        queries: &[(Bytes, (u64, u64))],
+        count: Option<usize>,
+    ) -> DbResult<Vec<(Bytes, Vec<StreamEntry>)>> {
+        let mut out = Vec::new();
+        for (key, after) in queries {
+            self.expire_if_needed(key);
+            match self.map.get(key) {
+                None => {}
+                Some(e) => match &e.value {
+                    Value::Stream(s) => {
+                        // Entries strictly greater than `after`. Range from
+                        // (ms, 0) upward, then filter — avoids seq+1 overflow
+                        // when after.seq == u64::MAX.
+                        let mut entries: Vec<_> = s
+                            .entries
+                            .range((after.0, 0)..)
+                            .filter(|(id, _)| **id > *after)
+                            .map(|(id, f)| (*id, f.clone()))
+                            .collect();
+                        if let Some(c) = count {
+                            entries.truncate(c);
+                        }
+                        if !entries.is_empty() {
+                            out.push((key.clone(), entries));
+                        }
+                    }
+                    _ => return Err(DbError::WrongType),
+                },
+            }
+        }
+        Ok(out)
     }
 
     pub fn dbsize(&self) -> u64 {
@@ -483,5 +2218,799 @@ mod tests {
         );
         assert_eq!(db.type_of(b"a"), Some("string"));
         assert_eq!(db.type_of(b"b"), None);
+    }
+
+    #[test]
+    fn wrongtype_matrix() {
+        // Every container value must reject string-kind access with WrongType,
+        // while string values keep working.
+        let db = db();
+        let containers = [
+            Value::List(VecDeque::from([Bytes::from_static(b"x")])),
+            Value::Set(HashSet::from([Bytes::from_static(b"x")])),
+            Value::Hash(HashMap::from([(
+                Bytes::from_static(b"f"),
+                Bytes::from_static(b"v"),
+            )])),
+            Value::ZSet(ZSet::default()),
+            Value::Stream(Stream::default()),
+        ];
+        for (i, v) in containers.into_iter().enumerate() {
+            let k = Bytes::from(format!("c{i}"));
+            db.set(k.clone(), v.clone(), SetOpts::default());
+            assert_eq!(db.type_of(&k), Some(v.type_name()));
+            assert!(db.get(&k).unwrap().as_bytes().is_none(), "{i}");
+            assert!(matches!(db.incr_by(&k, 1), Err(DbError::WrongType)), "{i}");
+        }
+        // Non-numeric strings still produce NotInt, not WrongType.
+        db.set(
+            Bytes::from_static(b"s"),
+            Value::Str(Bytes::from_static(b"abc")),
+            SetOpts::default(),
+        );
+        assert!(matches!(db.incr_by(b"s", 1), Err(DbError::NotInt)));
+        // SET overwrites any type without complaint (Redis semantics).
+        db.set(
+            Bytes::from_static(b"c0"),
+            Value::Str(Bytes::from_static(b"v")),
+            SetOpts::default(),
+        );
+        assert_eq!(db.get(b"c0"), Some(Value::Str(Bytes::from_static(b"v"))));
+    }
+
+    fn b(s: &str) -> Bytes {
+        Bytes::copy_from_slice(s.as_bytes())
+    }
+
+    #[test]
+    fn list_push_pop_order() {
+        let db = db();
+        // LPUSH k a b c -> [c, b, a]
+        assert_eq!(
+            db.push_list(b("l"), vec![b("a"), b("b"), b("c")], true),
+            Ok(3)
+        );
+        assert_eq!(db.lrange(b"l", 0, -1), Ok(vec![b("c"), b("b"), b("a")]));
+        // RPUSH appends in order
+        assert_eq!(db.push_list(b("l"), vec![b("d")], false), Ok(4));
+        assert_eq!(db.llen(b"l"), Ok(4));
+        // LPOP / RPOP
+        assert_eq!(db.pop_list(b"l", true, 1), Ok(Some(vec![b("c")])));
+        assert_eq!(db.pop_list(b"l", false, 1), Ok(Some(vec![b("d")])));
+        assert_eq!(db.lrange(b"l", 0, -1), Ok(vec![b("b"), b("a")]));
+        // missing -> None / 0 / empty
+        assert_eq!(db.pop_list(b"nope", true, 1), Ok(None));
+        assert_eq!(db.llen(b"nope"), Ok(0));
+        assert_eq!(db.lrange(b"nope", 0, -1), Ok(vec![]));
+        assert_eq!(db.lindex(b"nope", 0), Ok(None));
+    }
+
+    #[test]
+    fn list_pop_empties_key() {
+        let db = db();
+        db.push_list(b("l"), vec![b("x")], true).unwrap();
+        assert_eq!(db.pop_list(b"l", true, 10), Ok(Some(vec![b("x")])));
+        assert_eq!(db.exists(&[b("l")]), 0); // key removed
+        assert_eq!(db.type_of(b"l"), None);
+    }
+
+    #[test]
+    fn list_range_index() {
+        let db = db();
+        db.push_list(b("l"), vec![b("a"), b("b"), b("c"), b("d")], false)
+            .unwrap(); // [a,b,c,d]
+        assert_eq!(db.lrange(b"l", 1, 2), Ok(vec![b("b"), b("c")]));
+        assert_eq!(db.lrange(b"l", -2, -1), Ok(vec![b("c"), b("d")]));
+        assert_eq!(
+            db.lrange(b"l", 0, 100),
+            Ok(vec![b("a"), b("b"), b("c"), b("d")])
+        );
+        assert_eq!(db.lrange(b"l", 5, 10), Ok(Vec::new()));
+        assert_eq!(db.lrange(b"l", 2, 1), Ok(Vec::new()));
+        assert_eq!(db.lindex(b"l", 0), Ok(Some(b("a"))));
+        assert_eq!(db.lindex(b"l", -1), Ok(Some(b("d"))));
+        assert_eq!(db.lindex(b"l", 4), Ok(None));
+        assert_eq!(db.lindex(b"l", -5), Ok(None));
+    }
+
+    #[test]
+    fn list_set_trim() {
+        let db = db();
+        db.push_list(b("l"), vec![b("a"), b("b"), b("c")], false)
+            .unwrap();
+        db.lset(b"l", 1, b("B")).unwrap();
+        assert_eq!(db.lindex(b"l", 1), Ok(Some(b("B"))));
+        db.lset(b"l", -1, b("C")).unwrap();
+        assert_eq!(db.lindex(b"l", 2), Ok(Some(b("C"))));
+        assert!(matches!(db.lset(b"l", 3, b("x")), Err(DbError::OutOfRange)));
+        assert!(matches!(
+            db.lset(b"nope", 0, b("x")),
+            Err(DbError::NoSuchKey)
+        ));
+        db.ltrim(b"l", 0, 1).unwrap();
+        assert_eq!(db.lrange(b"l", 0, -1), Ok(vec![b("a"), b("B")]));
+        db.ltrim(b"l", 5, 10).unwrap(); // empty range removes key
+        assert_eq!(db.exists(&[b("l")]), 0);
+        db.ltrim(b"nope", 0, -1).unwrap(); // no-op
+    }
+
+    #[test]
+    fn list_pos() {
+        let db = db();
+        db.push_list(b("l"), vec![b("a"), b("b"), b("a"), b("c"), b("a")], false)
+            .unwrap();
+        assert_eq!(db.lpos(b"l", b"a", 1, None, 0), Ok(vec![0]));
+        assert_eq!(db.lpos(b"l", b"a", 2, None, 0), Ok(vec![2]));
+        assert_eq!(db.lpos(b"l", b"a", -1, None, 0), Ok(vec![4]));
+        assert_eq!(db.lpos(b"l", b"a", 1, Some(0), 0), Ok(vec![0, 2, 4]));
+        assert_eq!(db.lpos(b"l", b"a", 1, Some(2), 0), Ok(vec![0, 2]));
+        assert_eq!(db.lpos(b"l", b"zz", 1, None, 0), Ok(vec![]));
+        assert_eq!(db.lpos(b"l", b"a", 1, None, 2), Ok(vec![0])); // maxlen
+        assert!(matches!(
+            db.lpos(b"l", b"a", 0, None, 0),
+            Err(DbError::OutOfRange)
+        ));
+        assert_eq!(db.lpos(b"nope", b"a", 1, None, 0), Ok(vec![]));
+    }
+
+    #[test]
+    fn list_move() {
+        let db = db();
+        db.push_list(b("s"), vec![b("a"), b("b")], false).unwrap();
+        // RPOPLPUSH s d == move right->left
+        assert_eq!(db.lmove(b"s", b"d", false, true), Ok(Some(b("b"))));
+        assert_eq!(db.lrange(b"d", 0, -1), Ok(vec![b("b")]));
+        assert_eq!(db.lrange(b"s", 0, -1), Ok(vec![b("a")]));
+        // same-key rotate
+        db.push_list(b("r"), vec![b("1"), b("2"), b("3")], false)
+            .unwrap();
+        assert_eq!(db.lmove(b"r", b"r", true, false), Ok(Some(b("1"))));
+        assert_eq!(db.lrange(b"r", 0, -1), Ok(vec![b("2"), b("3"), b("1")]));
+        // missing src
+        assert_eq!(db.lmove(b"nope", b"d", true, true), Ok(None));
+        // wrongtype dst
+        db.set(b("str"), Value::Str(b("v")), SetOpts::default());
+        assert!(matches!(
+            db.lmove(b"s", b"str", true, true),
+            Err(DbError::WrongType)
+        ));
+    }
+
+    #[test]
+    fn list_wrongtype() {
+        let db = db();
+        db.set(b("s"), Value::Str(b("v")), SetOpts::default());
+        assert!(matches!(
+            db.push_list(b("s"), vec![b("x")], true),
+            Err(DbError::WrongType)
+        ));
+        assert!(matches!(
+            db.pop_list(b"s", true, 1),
+            Err(DbError::WrongType)
+        ));
+        assert!(matches!(db.llen(b"s"), Err(DbError::WrongType)));
+        assert!(matches!(db.lrange(b"s", 0, -1), Err(DbError::WrongType)));
+        // list ops reject container values too
+        db.set(
+            b("h"),
+            Value::Hash(HashMap::from([(b("f"), b("v"))])),
+            SetOpts::default(),
+        );
+        assert!(matches!(db.llen(b"h"), Err(DbError::WrongType)));
+    }
+
+    #[test]
+    fn hash_basic() {
+        let db = db();
+        // HSET returns count of NEW fields
+        assert_eq!(
+            db.hset(b("h"), vec![(b("f1"), b("v1")), (b("f2"), b("v2"))]),
+            Ok(2)
+        );
+        assert_eq!(
+            db.hset(b("h"), vec![(b("f1"), b("v1b"))]),
+            Ok(0) // update, not new
+        );
+        assert_eq!(db.hget(b"h", b"f1"), Ok(Some(b("v1b"))));
+        assert_eq!(db.hget(b"h", b"nope"), Ok(None));
+        assert_eq!(db.hget(b"nope", b"f"), Ok(None));
+        assert_eq!(db.hexists(b"h", b"f1"), Ok(true));
+        assert_eq!(db.hexists(b"h", b"nope"), Ok(false));
+        assert_eq!(db.hlen(b"h"), Ok(2));
+        assert_eq!(db.hlen(b"nope"), Ok(0));
+        assert_eq!(
+            db.hsetnx(b("h"), b("f1"), b("x")),
+            Ok(false) // exists
+        );
+        assert_eq!(db.hsetnx(b("h"), b("f3"), b("v3")), Ok(true));
+        assert_eq!(db.hlen(b"h"), Ok(3));
+    }
+
+    #[test]
+    fn hash_del_empties() {
+        let db = db();
+        db.hset(b("h"), vec![(b("a"), b("1")), (b("b"), b("2"))])
+            .unwrap();
+        assert_eq!(db.hdel(b"h", &[b("a"), b("nope")]), Ok(1));
+        assert_eq!(db.hdel(b"h", &[b("b")]), Ok(1));
+        assert_eq!(db.exists(&[b("h")]), 0); // removed when empty
+        assert_eq!(db.hdel(b"nope", &[b("f")]), Ok(0));
+    }
+
+    #[test]
+    fn hash_incr() {
+        let db = db();
+        assert_eq!(db.hincrby(b"h", b"n", 5), Ok(5));
+        assert_eq!(db.hincrby(b"h", b"n", -2), Ok(3));
+        assert_eq!(
+            db.hincrbyfloat(b"h", b"f", 1.5),
+            Ok(Bytes::from_static(b"1.5"))
+        );
+        assert_eq!(
+            db.hincrbyfloat(b"h", b"f", 0.5),
+            Ok(Bytes::from_static(b"2"))
+        );
+        db.hset(b("h"), vec![(b("s"), b("abc"))]).unwrap();
+        assert!(matches!(db.hincrby(b"h", b"s", 1), Err(DbError::NotInt)));
+    }
+
+    #[test]
+    fn hash_wrongtype() {
+        let db = db();
+        db.set(b("s"), Value::Str(b("v")), SetOpts::default());
+        assert!(matches!(db.hset(b("s"), vec![]), Err(DbError::WrongType)));
+        assert!(matches!(db.hget(b"s", b"f"), Err(DbError::WrongType)));
+        assert!(matches!(db.hlen(b"s"), Err(DbError::WrongType)));
+        assert!(matches!(db.hdel(b"s", &[b("f")]), Err(DbError::WrongType)));
+        assert!(matches!(db.hincrby(b"s", b"f", 1), Err(DbError::WrongType)));
+        // hash ops on lists
+        db.push_list(b("l"), vec![b("x")], true).unwrap();
+        assert!(matches!(db.hget(b"l", b"f"), Err(DbError::WrongType)));
+    }
+
+    #[test]
+    fn set_basic() {
+        let db = db();
+        assert_eq!(
+            db.sadd(b("s"), vec![b("a"), b("b"), b("a")]),
+            Ok(2) // dup counts once
+        );
+        assert_eq!(db.scard(b"s"), Ok(2));
+        assert_eq!(db.scard(b"nope"), Ok(0));
+        assert_eq!(db.sismember(b"s", b"a"), Ok(true));
+        assert_eq!(db.sismember(b"s", b"zz"), Ok(false));
+        assert_eq!(db.sismember(b"nope", b"a"), Ok(false));
+        let mut members = db.smembers(b"s").unwrap();
+        members.sort();
+        assert_eq!(members, vec![b("a"), b("b")]);
+        assert_eq!(db.smembers(b"nope"), Ok(vec![]));
+        assert_eq!(db.srem(b"s", &[b("a"), b("nope")]), Ok(1));
+        assert_eq!(db.srem(b"s", &[b("b")]), Ok(1));
+        assert_eq!(db.exists(&[Bytes::from_static(b"s")]), 0); // emptied -> removed
+        assert_eq!(db.srem(b"nope", &[b("x")]), Ok(0));
+    }
+
+    #[test]
+    fn set_rand_pop() {
+        let db = db();
+        db.sadd(b("s"), vec![b("a"), b("b"), b("c")]).unwrap();
+        // single random
+        assert_eq!(db.srandmember(b"s", None).unwrap().len(), 1);
+        assert_eq!(db.srandmember(b"nope", None), Ok(vec![]));
+        // positive count: distinct, capped at size
+        let v = db.srandmember(b"s", Some(2)).unwrap();
+        assert_eq!(v.len(), 2);
+        let v = db.srandmember(b"s", Some(99)).unwrap();
+        assert_eq!(v.len(), 3);
+        // negative count: with replacement
+        let v = db.srandmember(b"s", Some(-5)).unwrap();
+        assert_eq!(v.len(), 5);
+        assert!(v.iter().all(|o| o.is_some()));
+        assert_eq!(db.srandmember(b"s", Some(0)), Ok(vec![]));
+        // pop removes
+        let out = db.spop(b"s", 2).unwrap().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(db.scard(b"s"), Ok(1));
+        let out = db.spop(b"s", 5).unwrap().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(db.exists(&[Bytes::from_static(b"s")]), 0);
+        assert_eq!(db.spop(b"s", 1), Ok(None));
+    }
+
+    #[test]
+    fn set_ops() {
+        let db = db();
+        db.sadd(b("a"), vec![b("1"), b("2"), b("3")]).unwrap();
+        db.sadd(b("b"), vec![b("2"), b("3"), b("4")]).unwrap();
+        let mut u: Vec<Bytes> = db
+            .set_op(&[b("a"), b("b")], SetOp::Union)
+            .unwrap()
+            .into_iter()
+            .collect();
+        u.sort();
+        assert_eq!(u, vec![b("1"), b("2"), b("3"), b("4")]);
+        let mut i: Vec<Bytes> = db
+            .set_op(&[b("a"), b("b")], SetOp::Inter)
+            .unwrap()
+            .into_iter()
+            .collect();
+        i.sort();
+        assert_eq!(i, vec![b("2"), b("3")]);
+        let d: Vec<Bytes> = db
+            .set_op(&[b("a"), b("b")], SetOp::Diff)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(d, vec![b("1")]);
+        // missing keys = empty sets; inter with missing = empty
+        assert!(db
+            .set_op(&[b("a"), b("nope")], SetOp::Inter)
+            .unwrap()
+            .is_empty());
+        let u = db
+            .set_op(&[b("nope"), b("also-nope")], SetOp::Union)
+            .unwrap();
+        assert!(u.is_empty());
+        // STORE overwrites dest, deletes on empty
+        assert_eq!(
+            db.set_op_store(b("d"), &[b("a"), b("b")], SetOp::Inter),
+            Ok(2)
+        );
+        assert_eq!(db.scard(b"d"), Ok(2));
+        assert_eq!(db.set_op_store(b("d"), &[b("nope")], SetOp::Union), Ok(0));
+        assert_eq!(db.exists(&[Bytes::from_static(b"d")]), 0);
+        // wrongtype anywhere fails the op
+        db.set(
+            Bytes::from_static(b"str"),
+            Value::Str(Bytes::from_static(b"v")),
+            SetOpts::default(),
+        );
+        assert!(matches!(
+            db.set_op(&[b("a"), b("str")], SetOp::Union),
+            Err(DbError::WrongType)
+        ));
+        assert!(matches!(
+            db.sadd(b("str"), vec![b("x")]),
+            Err(DbError::WrongType)
+        ));
+    }
+
+    fn zo() -> ZAddOpts {
+        ZAddOpts::default()
+    }
+
+    #[test]
+    fn zset_add_score() {
+        let db = db();
+        assert_eq!(
+            db.zadd(
+                b("z"),
+                vec![(1.0, b("a")), (2.0, b("b")), (3.0, b("c"))],
+                zo()
+            ),
+            Ok(ZAddOut::Count(3))
+        );
+        // re-add same scores: added=0
+        assert_eq!(
+            db.zadd(b("z"), vec![(1.0, b("a"))], zo()),
+            Ok(ZAddOut::Count(0))
+        );
+        // update score: added=0, still works
+        assert_eq!(
+            db.zadd(b("z"), vec![(5.0, b("a"))], zo()),
+            Ok(ZAddOut::Count(0))
+        );
+        assert_eq!(db.zscore(b"z", b"a"), Ok(Some(5.0)));
+        assert_eq!(db.zscore(b"z", b"nope"), Ok(None));
+        assert_eq!(db.zscore(b"nope", b"a"), Ok(None));
+        assert_eq!(db.zcard(b"z"), Ok(3));
+        assert_eq!(db.zcard(b"nope"), Ok(0));
+        // CH counts updates too
+        let mut ch = zo();
+        ch.ch = true;
+        assert_eq!(
+            db.zadd(b("z"), vec![(6.0, b("a")), (7.0, b("new"))], ch),
+            Ok(ZAddOut::Count(2))
+        );
+        // NX / XX
+        let mut nx = zo();
+        nx.nx = true;
+        assert_eq!(
+            db.zadd(b("z"), vec![(9.0, b("a")), (9.0, b("fresh"))], nx),
+            Ok(ZAddOut::Count(1))
+        );
+        assert_eq!(db.zscore(b"z", b"a"), Ok(Some(6.0))); // unchanged
+        let mut xx = zo();
+        xx.xx = true;
+        assert_eq!(
+            db.zadd(b("z"), vec![(9.0, b("a")), (9.0, b("ghost"))], xx),
+            Ok(ZAddOut::Count(0))
+        );
+        assert_eq!(db.zscore(b"z", b"a"), Ok(Some(9.0)));
+        assert_eq!(db.zscore(b"z", b"ghost"), Ok(None));
+        // XX on missing key
+        assert_eq!(
+            db.zadd(b("nope"), vec![(1.0, b("a"))], xx),
+            Ok(ZAddOut::Count(0))
+        );
+        assert_eq!(db.exists(&[Bytes::from_static(b"nope")]), 0);
+        // GT / LT
+        let mut gt = zo();
+        gt.gt = true;
+        assert_eq!(
+            db.zadd(b("z"), vec![(1.0, b("a")), (100.0, b("b"))], gt),
+            Ok(ZAddOut::Count(0))
+        );
+        assert_eq!(db.zscore(b"z", b"b"), Ok(Some(100.0))); // raised
+        assert_eq!(db.zscore(b"z", b"a"), Ok(Some(9.0))); // not lowered
+                                                          // NaN rejected
+        assert!(matches!(
+            db.zadd(b("z"), vec![(f64::NAN, b("x"))], zo()),
+            Err(DbError::NotFloat)
+        ));
+    }
+
+    #[test]
+    fn zset_rank_range() {
+        let db = db();
+        db.zadd(
+            b("z"),
+            vec![(1.0, b("a")), (2.0, b("b")), (3.0, b("c"))],
+            zo(),
+        )
+        .unwrap();
+        assert_eq!(db.zrank(b"z", b"a", false), Ok(Some(0)));
+        assert_eq!(db.zrank(b"z", b"c", false), Ok(Some(2)));
+        assert_eq!(db.zrank(b"z", b"a", true), Ok(Some(2)));
+        assert_eq!(db.zrank(b"z", b"nope", false), Ok(None));
+        assert_eq!(db.zrank(b"nope", b"a", false), Ok(None));
+        // same score orders by member (lexicographic tiebreak like Redis)
+        db.zadd(b("z"), vec![(2.0, b("aa"))], zo()).unwrap();
+        let r = db.zrange(b"z", 0, -1, false).unwrap();
+        let members: Vec<Bytes> = r.into_iter().map(|(m, _)| m).collect();
+        assert_eq!(members, vec![b("a"), b("aa"), b("b"), b("c")]);
+        assert_eq!(
+            db.zrange(b"z", 0, -1, true)
+                .unwrap()
+                .into_iter()
+                .map(|(m, _)| m)
+                .collect::<Vec<_>>(),
+            vec![b("c"), b("b"), b("aa"), b("a")]
+        );
+        assert_eq!(db.zrange(b"z", 1, 2, false).unwrap().len(), 2);
+        assert_eq!(db.zrange(b"z", -2, -1, false).unwrap().len(), 2);
+        assert_eq!(db.zrange(b"z", 9, 10, false), Ok(vec![]));
+        assert_eq!(db.zrange(b"nope", 0, -1, false), Ok(vec![]));
+    }
+
+    #[test]
+    fn zset_score_ranges() {
+        let db = db();
+        db.zadd(
+            b("z"),
+            vec![(1.0, b("a")), (2.0, b("b")), (3.0, b("c"))],
+            zo(),
+        )
+        .unwrap();
+        let sb = |v: f64, ex: bool| ScoreBound {
+            val: v,
+            exclusive: ex,
+        };
+        assert_eq!(db.zcount(b"z", sb(1.0, false), sb(2.0, false)), Ok(2));
+        assert_eq!(db.zcount(b"z", sb(1.0, true), sb(3.0, false)), Ok(2)); // (1,3]
+        assert_eq!(db.zcount(b"z", sb(2.0, true), sb(2.0, true)), Ok(0)); // empty
+        assert_eq!(
+            db.zcount(b"z", sb(f64::NEG_INFINITY, false), sb(f64::INFINITY, false)),
+            Ok(3)
+        );
+        assert_eq!(db.zcount(b"nope", sb(0.0, false), sb(1.0, false)), Ok(0));
+        let r = db
+            .zrangebyscore(b"z", sb(1.0, false), sb(3.0, false), 1, Some(1))
+            .unwrap();
+        assert_eq!(r, vec![(b("b"), 2.0)]);
+        let r = db
+            .zrangebyscore(b"z", sb(1.0, false), sb(3.0, false), 0, None)
+            .unwrap();
+        assert_eq!(r.len(), 3);
+    }
+
+    #[test]
+    fn zset_rem_pop() {
+        let db = db();
+        db.zadd(b("z"), vec![(1.0, b("a")), (2.0, b("b"))], zo())
+            .unwrap();
+        assert_eq!(db.zrem(b"z", &[b("a"), b("nope")]), Ok(1));
+        assert_eq!(db.zrem(b"z", &[b("b")]), Ok(1));
+        assert_eq!(db.exists(&[Bytes::from_static(b"z")]), 0);
+        assert_eq!(db.zrem(b"nope", &[b("x")]), Ok(0));
+        db.zadd(
+            b("p"),
+            vec![(1.0, b("a")), (2.0, b("b")), (3.0, b("c"))],
+            zo(),
+        )
+        .unwrap();
+        assert_eq!(db.zpop(b"p", true, 1), Ok(vec![(b("a"), 1.0)]));
+        assert_eq!(
+            db.zpop(b"p", false, 5),
+            Ok(vec![(b("c"), 3.0), (b("b"), 2.0)])
+        );
+        assert_eq!(db.exists(&[Bytes::from_static(b"p")]), 0);
+        assert_eq!(db.zpop(b"nope", true, 1), Ok(vec![]));
+    }
+
+    #[test]
+    fn zset_incr_wrongtype() {
+        let db = db();
+        // ZADD INCR behaves like ZINCRBY
+        let mut incr = zo();
+        incr.incr = true;
+        assert_eq!(
+            db.zadd(b("z"), vec![(5.0, b("a"))], incr),
+            Ok(ZAddOut::Score(5.0))
+        );
+        assert_eq!(
+            db.zadd(b("z"), vec![(2.0, b("a"))], incr),
+            Ok(ZAddOut::Score(7.0))
+        );
+        db.set(
+            Bytes::from_static(b"s"),
+            Value::Str(Bytes::from_static(b"v")),
+            SetOpts::default(),
+        );
+        assert!(matches!(
+            db.zadd(Bytes::from_static(b"s"), vec![(1.0, b("a"))], zo()),
+            Err(DbError::WrongType)
+        ));
+        assert!(matches!(db.zscore(b"s", b"a"), Err(DbError::WrongType)));
+        assert!(matches!(db.zcard(b"s"), Err(DbError::WrongType)));
+        assert!(matches!(
+            db.zrank(b"s", b"a", false),
+            Err(DbError::WrongType)
+        ));
+    }
+
+    #[test]
+    fn bitmap_set_get() {
+        let db = db();
+        // bit 7 (LSB of first byte) flips 0x00 -> 0x01
+        assert_eq!(db.setbit(b("b"), 7, true), Ok(false));
+        assert_eq!(db.getbit(b"b", 7), Ok(true));
+        assert_eq!(db.getbit(b"b", 0), Ok(false));
+        assert_eq!(db.setbit(b("b"), 7, true), Ok(true)); // prev was set
+                                                          // bit 0 = MSB
+        db.setbit(b("b"), 0, true).unwrap();
+        assert_eq!(db.get(b"b"), Some(Value::Str(Bytes::from_static(b"\x81"))));
+        // beyond length reads as 0; missing key reads as 0
+        assert_eq!(db.getbit(b"b", 100), Ok(false));
+        assert_eq!(db.getbit(b"nope", 0), Ok(false));
+        // huge offset rejected
+        assert!(matches!(
+            db.setbit(b("b"), u64::MAX, true),
+            Err(DbError::BitOffset)
+        ));
+        // containers rejected
+        db.push_list(Bytes::from_static(b"l"), vec![b("x")], true)
+            .unwrap();
+        assert!(matches!(
+            db.setbit(b("l"), 0, true),
+            Err(DbError::WrongType)
+        ));
+        assert!(matches!(db.getbit(b"l", 0), Err(DbError::WrongType)));
+        assert!(matches!(
+            db.bitcount(b"l", None, None, false),
+            Err(DbError::WrongType)
+        ));
+    }
+
+    #[test]
+    fn bitmap_count() {
+        let db = db();
+        db.set(
+            b("b"),
+            Value::Str(Bytes::from_static(b"\xff\xf0\x00")),
+            SetOpts::default(),
+        );
+        assert_eq!(db.bitcount(b"b", None, None, false), Ok(12));
+        assert_eq!(db.bitcount(b"b", Some(0), Some(0), false), Ok(8));
+        assert_eq!(db.bitcount(b"b", Some(0), Some(1), false), Ok(12));
+        assert_eq!(db.bitcount(b"b", Some(-1), Some(-1), false), Ok(0));
+        assert_eq!(db.bitcount(b"b", Some(5), Some(1), false), Ok(0)); // start > stop
+        assert_eq!(db.bitcount(b"nope", None, None, false), Ok(0));
+        // BIT mode
+        assert_eq!(db.bitcount(b"b", Some(0), Some(7), true), Ok(8));
+        assert_eq!(db.bitcount(b"b", Some(8), Some(11), true), Ok(4));
+        assert_eq!(db.bitcount(b"b", Some(-8), Some(-1), true), Ok(0));
+    }
+
+    #[test]
+    fn bitmap_op() {
+        let db = db();
+        db.set(
+            b("a"),
+            Value::Str(Bytes::from_static(b"\x0f")),
+            SetOpts::default(),
+        );
+        db.set(
+            b("c"),
+            Value::Str(Bytes::from_static(b"\x33")),
+            SetOpts::default(),
+        );
+        assert_eq!(db.bitop(BitOp::And, b("d"), &[b("a"), b("c")]), Ok(1));
+        assert_eq!(db.get(b"d"), Some(Value::Str(Bytes::from_static(b"\x03"))));
+        assert_eq!(db.bitop(BitOp::Or, b("d"), &[b("a"), b("c")]), Ok(1));
+        assert_eq!(db.get(b"d"), Some(Value::Str(Bytes::from_static(b"\x3f"))));
+        assert_eq!(db.bitop(BitOp::Xor, b("d"), &[b("a"), b("c")]), Ok(1));
+        assert_eq!(db.get(b"d"), Some(Value::Str(Bytes::from_static(b"\x3c"))));
+        assert_eq!(db.bitop(BitOp::Not, b("d"), &[b("a")]), Ok(1));
+        assert_eq!(db.get(b"d"), Some(Value::Str(Bytes::from_static(b"\xf0"))));
+        // missing inputs = empty
+        assert_eq!(db.bitop(BitOp::And, b("d"), &[b("nope")]), Ok(0));
+        // wrongtype input fails
+        db.push_list(Bytes::from_static(b"l"), vec![b("x")], true)
+            .unwrap();
+        assert!(matches!(
+            db.bitop(BitOp::And, b("d"), &[b("a"), b("l")]),
+            Err(DbError::WrongType)
+        ));
+    }
+
+    #[test]
+    fn bitmap_pos() {
+        let db = db();
+        db.set(
+            b("b"),
+            Value::Str(Bytes::from_static(b"\x00\xff\xf0")),
+            SetOpts::default(),
+        );
+        assert_eq!(db.bitpos(b"b", true, None, None, false), Ok(8));
+        assert_eq!(db.bitpos(b"b", false, None, None, false), Ok(0));
+        assert_eq!(db.bitpos(b"b", true, Some(2), None, false), Ok(16));
+        assert_eq!(db.bitpos(b"b", true, Some(0), Some(0), false), Ok(-1));
+        assert_eq!(db.bitpos(b"b", false, Some(1), Some(1), false), Ok(-1));
+        assert_eq!(db.bitpos(b"nope", true, None, None, false), Ok(-1));
+        assert_eq!(db.bitpos(b"nope", false, None, None, false), Ok(0));
+        // all-ones string, searching 0 without end -> past the end
+        db.set(
+            b("f"),
+            Value::Str(Bytes::from_static(b"\xff")),
+            SetOpts::default(),
+        );
+        assert_eq!(db.bitpos(b"f", false, None, None, false), Ok(8));
+        assert_eq!(db.bitpos(b"f", false, Some(0), Some(0), false), Ok(-1));
+        // BIT mode
+        assert_eq!(db.bitpos(b"b", true, Some(0), Some(7), true), Ok(-1));
+        assert_eq!(db.bitpos(b"b", true, Some(8), Some(15), true), Ok(8));
+    }
+
+    fn fields() -> Vec<(Bytes, Bytes)> {
+        vec![(b("f"), b("v"))]
+    }
+
+    #[test]
+    fn stream_add_order() {
+        let db = db();
+        // explicit IDs
+        assert_eq!(
+            db.xadd(b("s"), NewId::Exact(1, 1), fields(), None),
+            Ok((1, 1))
+        );
+        assert_eq!(
+            db.xadd(b("s"), NewId::Exact(1, 2), fields(), None),
+            Ok((1, 2))
+        );
+        // 0-0 rejected
+        assert!(matches!(
+            db.xadd(b("s"), NewId::Exact(0, 0), fields(), None),
+            Err(DbError::StreamMsg(_))
+        ));
+        // smaller/equal rejected
+        assert!(matches!(
+            db.xadd(b("s"), NewId::Exact(1, 2), fields(), None),
+            Err(DbError::StreamMsg(_))
+        ));
+        assert!(matches!(
+            db.xadd(b("s"), NewId::MsTime(0), fields(), None),
+            Err(DbError::StreamMsg(_))
+        ));
+        // ms-auto bumps seq on same ms
+        assert_eq!(
+            db.xadd(b("s"), NewId::MsTime(1), fields(), None),
+            Ok((1, 3))
+        );
+        assert_eq!(
+            db.xadd(b("s"), NewId::MsTime(5), fields(), None),
+            Ok((5, 0))
+        );
+        assert_eq!(db.xlen(b"s"), Ok(4));
+        assert_eq!(db.xlen(b"nope"), Ok(0));
+        assert_eq!(db.xlast(b"s"), Ok(Some((5, 0))));
+        assert_eq!(db.xlast(b"nope"), Ok(None));
+        assert_eq!(db.type_of(b"s"), Some("stream"));
+    }
+
+    #[test]
+    fn stream_range_del_trim() {
+        let db = db();
+        for i in 1..=5u64 {
+            db.xadd(b("s"), NewId::Exact(i, 0), fields(), None).unwrap();
+        }
+        let r = db.xrange(b"s", (2, 0), (4, 0), false, None).unwrap();
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].0, (2, 0));
+        let r = db
+            .xrange(b"s", (u64::MAX, u64::MAX), (0, 0), true, Some(2))
+            .unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].0, (5, 0)); // reversed
+        assert_eq!(db.xrange(b"s", (4, 0), (2, 0), false, None), Ok(vec![]));
+        assert_eq!(db.xrange(b"s", (2, 0), (4, 0), true, None), Ok(vec![])); // rev with start<stop is empty
+        assert_eq!(
+            db.xrange(b"nope", (0, 0), (u64::MAX, u64::MAX), false, None),
+            Ok(vec![])
+        );
+        assert_eq!(db.xdel(b"s", &[(2, 0), (99, 0)]), Ok(1));
+        assert_eq!(db.xlen(b"s"), Ok(4));
+        assert_eq!(db.xtrim(b"s", 2), Ok(2));
+        assert_eq!(db.xlen(b"s"), Ok(2));
+        assert_eq!(db.xtrim(b"nope", 10), Ok(0));
+        // MAXLEN on XADD
+        db.xadd(
+            b("s"),
+            NewId::Exact(9, 0),
+            fields(),
+            Some(StreamTrim::MaxLen(2)),
+        )
+        .unwrap();
+        assert_eq!(db.xlen(b"s"), Ok(2));
+        // MINID on XADD
+        db.xadd(
+            b("s"),
+            NewId::Exact(10, 0),
+            fields(),
+            Some(StreamTrim::MinId(9, 0)),
+        )
+        .unwrap();
+        let r = db
+            .xrange(b"s", (0, 0), (u64::MAX, u64::MAX), false, None)
+            .unwrap();
+        assert!(r.iter().all(|(id, _)| *id >= (9, 0)));
+    }
+
+    #[test]
+    fn stream_read() {
+        let db = db();
+        db.xadd(b("s"), NewId::Exact(1, 0), fields(), None).unwrap();
+        db.xadd(b("s"), NewId::Exact(2, 0), fields(), None).unwrap();
+        let r = db.xread(&[(b("s"), (0, 0))], None).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].1.len(), 2);
+        let r = db.xread(&[(b("s"), (1, 0))], None).unwrap();
+        assert_eq!(r[0].1.len(), 1);
+        assert_eq!(r[0].1[0].0, (2, 0));
+        let r = db.xread(&[(b("s"), (2, 0))], None).unwrap();
+        assert!(r.is_empty()); // nothing new -> omitted
+        let r = db.xread(&[(b("s"), (0, 0))], Some(1)).unwrap();
+        assert_eq!(r[0].1.len(), 1);
+        let r = db.xread(&[(b("nope"), (0, 0))], None).unwrap();
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn stream_wrongtype() {
+        let db = db();
+        db.set(
+            Bytes::from_static(b"s"),
+            Value::Str(Bytes::from_static(b"v")),
+            SetOpts::default(),
+        );
+        assert!(matches!(
+            db.xadd(Bytes::from_static(b"s"), NewId::Auto, fields(), None),
+            Err(DbError::WrongType)
+        ));
+        assert!(matches!(db.xlen(b"s"), Err(DbError::WrongType)));
+        assert!(matches!(
+            db.xrange(b"s", (0, 0), (u64::MAX, u64::MAX), false, None),
+            Err(DbError::WrongType)
+        ));
     }
 }
