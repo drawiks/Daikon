@@ -1,183 +1,480 @@
 use crate::app::App;
+use crate::session::ConnState;
 use bytes::Bytes;
 use daikon_core::{DbError, SetOpts, Value};
 use daikon_protocol::Frame;
 use std::sync::Arc;
 
-/// Execute one command frame, returning the RESP reply plus optional AOF
-/// journal bytes (present only for successful mutating commands).
-pub fn execute(app: &Arc<App>, frame: Frame) -> (Frame, Option<Bytes>) {
+/// Execute one command frame, returning reply frames plus optional AOF
+/// Execute one command frame: reply frames plus AOF journal chunks
+/// (one per applied mutation).
+pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Frame>, Vec<Bytes>) {
     let args = match frame {
         Frame::Array(items) => items,
         Frame::Bulk(b) => vec![Frame::Bulk(b)],
-        other => return (other, None), // inline commands (PING as simple string etc.)
+        other => return (vec![other], vec![]), // inline commands (PING as simple string etc.)
     };
     if args.is_empty() {
-        return (Frame::Error("ERR empty command".into()), None);
+        return (vec![Frame::Error("ERR empty command".into())], vec![]);
     }
     let cmd = match args.first() {
         Some(Frame::Bulk(b)) => b.clone(),
-        _ => return (Frame::Error("ERR bad command format".into()), None),
+        _ => return (vec![Frame::Error("ERR bad command format".into())], vec![]),
     };
     let name = cmd.to_ascii_uppercase();
-    let write = is_write_command(&name);
-    // Clone args for AOF translation before dispatch consumes them
-    // (only for mutating commands; Bytes clones are refcount bumps).
-    let log_src: Option<Vec<Frame>> = if write { Some(args.clone()) } else { None };
-    let mut it = args.into_iter();
-    it.next(); // skip command name
-    let rest: Vec<Frame> = it.collect();
+    // Subscribed mode: only the (P)SUBSCRIBE family, PING, QUIT and RESET.
+    if state.subscribed()
+        && !matches!(
+            name.as_slice(),
+            b"SUBSCRIBE"
+                | b"UNSUBSCRIBE"
+                | b"PSUBSCRIBE"
+                | b"PUNSUBSCRIBE"
+                | b"PING"
+                | b"QUIT"
+                | b"RESET"
+        )
+    {
+        return (
+            vec![Frame::Error(format!(
+                "Can't execute '{}': only (P|SUBSCRIBE) / (P|UNSUBSCRIBE) / PING / QUIT / RESET are allowed in this context",
+                String::from_utf8_lossy(&cmd).to_lowercase()
+            ))],
+            vec![],
+        );
+    }
 
-    let reply = match name.as_slice() {
-        b"PING" => ping(&rest),
-        b"ECHO" => echo(&rest),
-        b"SET" => set(app, &rest),
-        b"GET" => get(app, &rest),
-        b"STRLEN" => strlen(app, &rest),
-        b"DEL" => del(app, &rest),
-        b"EXISTS" => exists(app, &rest),
-        b"EXPIRE" | b"PEXPIRE" => expire(app, &rest, /*ms*/ &*name == b"PEXPIRE"),
-        b"EXPIREAT" | b"PEXPIREAT" => expireat(app, &rest, /*ms*/ &*name == b"PEXPIREAT"),
-        b"TTL" | b"PTTL" => ttl(app, &rest, /*ms*/ &*name == b"PTTL"),
-        b"PERSIST" => persist(app, &rest),
-        b"TYPE" => type_cmd(app, &rest),
-        b"INCR" => incr(app, &rest, 1),
-        b"DECR" => incr(app, &rest, -1),
-        b"INCRBY" | b"DECRBY" => incrby(app, &rest, &*name == b"INCRBY"),
-        b"LPUSH" => push_list(app, &rest, true),
-        b"RPUSH" => push_list(app, &rest, false),
-        b"LPOP" => pop_list(app, &rest, true),
-        b"RPOP" => pop_list(app, &rest, false),
-        b"LLEN" => llen(app, &rest),
-        b"LRANGE" => lrange(app, &rest),
-        b"LINDEX" => lindex(app, &rest),
-        b"LSET" => lset(app, &rest),
-        b"LTRIM" => ltrim(app, &rest),
-        b"LPOS" => lpos(app, &rest),
-        b"LMOVE" => lmove(app, &rest),
-        b"RPOPLPUSH" => rpoplpush(app, &rest),
-        b"HSET" => hset(app, &rest),
-        b"HSETNX" => hsetnx(app, &rest),
-        b"HGET" => hget(app, &rest),
-        b"HMGET" => hmget(app, &rest),
-        b"HDEL" => hdel(app, &rest),
-        b"HEXISTS" => hexists(app, &rest),
-        b"HLEN" => hlen(app, &rest),
-        b"HGETALL" => hgetall(app, &rest),
-        b"HKEYS" => hkeys(app, &rest),
-        b"HVALS" => hvals(app, &rest),
-        b"HSTRLEN" => hstrlen(app, &rest),
-        b"HINCRBY" => hincrby(app, &rest),
-        b"HINCRBYFLOAT" => hincrbyfloat(app, &rest),
-        b"SADD" => sadd(app, &rest),
-        b"SREM" => srem(app, &rest),
-        b"SMEMBERS" => smembers(app, &rest),
-        b"SISMEMBER" => sismember(app, &rest),
-        b"SMISMEMBER" => smismember(app, &rest),
-        b"SCARD" => scard(app, &rest),
-        b"SRANDMEMBER" => srandmember(app, &rest),
-        b"SPOP" => spop(app, &rest),
-        b"SUNION" => set_op(app, &rest, daikon_core::SetOp::Union),
-        b"SINTER" => set_op(app, &rest, daikon_core::SetOp::Inter),
-        b"SDIFF" => set_op(app, &rest, daikon_core::SetOp::Diff),
-        b"SUNIONSTORE" => set_op_store(app, &rest, daikon_core::SetOp::Union),
-        b"SINTERSTORE" => set_op_store(app, &rest, daikon_core::SetOp::Inter),
-        b"SDIFFSTORE" => set_op_store(app, &rest, daikon_core::SetOp::Diff),
-        b"ZADD" => zadd(app, &rest),
-        b"ZSCORE" => zscore(app, &rest),
-        b"ZMSCORE" => zmscore(app, &rest),
-        b"ZRANK" => zrank(app, &rest, false),
-        b"ZREVRANK" => zrank(app, &rest, true),
-        b"ZCARD" => zcard(app, &rest),
-        b"ZREM" => zrem(app, &rest),
-        b"ZINCRBY" => zincrby(app, &rest),
-        b"ZPOPMIN" => zpop(app, &rest, true),
-        b"ZPOPMAX" => zpop(app, &rest, false),
-        b"ZCOUNT" => zcount(app, &rest),
-        b"ZRANGE" => zrange(app, &rest, false),
-        b"ZREVRANGE" => zrange(app, &rest, true),
-        b"ZRANGEBYSCORE" => zrangebyscore(app, &rest),
-        b"SETBIT" => setbit(app, &rest),
-        b"GETBIT" => getbit(app, &rest),
-        b"BITCOUNT" => bitcount(app, &rest),
-        b"BITOP" => bitop(app, &rest),
-        b"BITPOS" => bitpos(app, &rest),
-        b"XADD" => xadd(app, &rest),
-        b"XLEN" => xlen(app, &rest),
-        b"XRANGE" => xrange(app, &rest, false),
-        b"XREVRANGE" => xrange(app, &rest, true),
-        b"XREAD" => xread(app, &rest),
-        b"XDEL" => xdel(app, &rest),
-        b"XTRIM" => xtrim(app, &rest),
-        b"SAVE" => save(app, &rest),
-        b"BGSAVE" => bgsave(app, &rest),
-        b"BGREWRITEAOF" => bgrewriteaof(app, &rest),
-        b"LASTSAVE" => lastsave(app, &rest),
-        b"DBSIZE" => Frame::Integer(app.db.dbsize() as i64),
-        b"FLUSHDB" | b"FLUSHALL" => {
-            app.db.flush();
-            Frame::Simple("OK".into())
-        }
-        b"COMMAND" | b"CONFIG" | b"CLIENT" => Frame::Array(vec![]), // handshake noise from clients
-        _ => Frame::Error(format!(
+    // Transaction control (never queued, never journaled).
+    match name.as_slice() {
+        b"MULTI" => return multi(state, &args[1..]),
+        b"EXEC" => return exec_txn(app, state),
+        b"DISCARD" => return discard(state),
+        b"WATCH" => return watch(app, state, &args[1..]),
+        b"UNWATCH" => return unwatch(state),
+        _ => {}
+    }
+
+    // Table lookup: unknown commands fail fast and poison an open MULTI.
+    let Some(def) = lookup(&name) else {
+        let err = Frame::Error(format!(
             "ERR unknown command '{}'",
-            String::from_utf8_lossy(&name)
-        )),
+            String::from_utf8_lossy(&cmd)
+        ));
+        if state.in_multi() {
+            state.txn_dirty = true;
+        }
+        return (vec![err], vec![]);
     };
-    let log = log_src.and_then(|a| daikon_persistence::translate(&a, &reply));
-    (reply, log)
+    if args.len() - 1 < def.min || def.max.is_some_and(|m| args.len() - 1 > m) {
+        let err = Frame::Error(format!(
+            "ERR wrong number of arguments for '{}' command",
+            String::from_utf8_lossy(&name).to_lowercase()
+        ));
+        if state.in_multi() {
+            state.txn_dirty = true;
+        }
+        return (vec![err], vec![]);
+    }
+
+    // Queue everything else while MULTI is active.
+    if state.in_multi() {
+        state.txn_queue.as_mut().unwrap().push(args);
+        return (vec![Frame::Simple("QUEUED".into())], vec![]);
+    }
+
+    // Scripts run exclusively (atomicity); everything else shares the guard.
+    // (EXEC already holds the exclusive guard across its drain.)
+    if matches!(name.as_slice(), b"EVAL" | b"EVALSHA") {
+        let _guard = app.atomic_lock.write();
+        dispatch_frame(app, state, args)
+    } else {
+        let _guard = app.atomic_lock.read();
+        dispatch_frame(app, state, args)
+    }
 }
 
-/// Mutating commands: bump the dirty counter (and feed AOF) on success.
-pub fn is_write_command(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"SET"
-            | b"DEL"
-            | b"EXPIRE"
-            | b"PEXPIRE"
-            | b"EXPIREAT"
-            | b"PEXPIREAT"
-            | b"PERSIST"
-            | b"INCR"
-            | b"DECR"
-            | b"INCRBY"
-            | b"DECRBY"
-            | b"LPUSH"
-            | b"RPUSH"
-            | b"LPOP"
-            | b"RPOP"
-            | b"LSET"
-            | b"LTRIM"
-            | b"LMOVE"
-            | b"RPOPLPUSH"
-            | b"HSET"
-            | b"HSETNX"
-            | b"HDEL"
-            | b"HINCRBY"
-            | b"HINCRBYFLOAT"
-            | b"SADD"
-            | b"SREM"
-            | b"SPOP"
-            | b"SUNIONSTORE"
-            | b"SINTERSTORE"
-            | b"SDIFFSTORE"
-            | b"ZADD"
-            | b"ZREM"
-            | b"ZINCRBY"
-            | b"ZPOPMIN"
-            | b"ZPOPMAX"
-            | b"SETBIT"
-            | b"BITOP"
-            | b"XADD"
-            | b"XDEL"
-            | b"XTRIM"
-            | b"FLUSHDB"
-            | b"FLUSHALL"
-    )
+/// Dispatch one validated command frame: run the handler, translate the AOF
+/// journal bytes. No locking here — callers hold the appropriate guard
+/// (shared for normal commands, exclusive for EXEC/EVAL drains).
+pub(crate) fn dispatch_frame(
+    app: &Arc<App>,
+    state: &mut ConnState,
+    args: Vec<Frame>,
+) -> (Vec<Frame>, Vec<Bytes>) {
+    let Some((upper, rest)) = split_args(&args) else {
+        return (vec![Frame::Error("ERR bad command format".into())], vec![]);
+    };
+    let Some(def) = lookup(&upper) else {
+        let original = match &args[0] {
+            Frame::Bulk(b) => b.clone(),
+            _ => Bytes::new(),
+        };
+        return (
+            vec![Frame::Error(format!(
+                "ERR unknown command '{}'",
+                String::from_utf8_lossy(&original)
+            ))],
+            vec![],
+        );
+    };
+    if rest.len() < def.min || def.max.is_some_and(|m| rest.len() > m) {
+        return (
+            vec![Frame::Error(format!(
+                "ERR wrong number of arguments for '{}' command",
+                String::from_utf8_lossy(&upper).to_lowercase()
+            ))],
+            vec![],
+        );
+    }
+    let (replies, mut logs) = (def.run)(app, state, rest);
+    // AOF journal: handler-provided chunks (EVAL effects) plus the standard
+    // translation for mutating commands.
+    if let Some(r) = replies.first() {
+        if let Some(b) = daikon_persistence::translate(&args, r) {
+            logs.push(b);
+        }
+    }
+    (replies, logs)
 }
 
-fn arg_bulk(f: &Frame) -> Option<Bytes> {
+/// Split a command frame into (UPPERCASED name, rest).
+fn split_args(args: &[Frame]) -> Option<(Vec<u8>, &[Frame])> {
+    let Frame::Bulk(cmd) = args.first()? else {
+        return None;
+    };
+    Some((cmd.to_ascii_uppercase(), &args[1..]))
+}
+
+/// Command table lookup by UPPERCASED name.
+fn lookup(upper: &[u8]) -> Option<&'static CommandDef> {
+    std::str::from_utf8(upper)
+        .ok()
+        .and_then(|s| COMMANDS.get(s))
+}
+
+type Handler = fn(&Arc<App>, &mut ConnState, &[Frame]) -> (Vec<Frame>, Vec<Bytes>);
+
+struct CommandDef {
+    min: usize,
+    max: Option<usize>,
+    run: Handler,
+}
+
+macro_rules! h {
+    ($f:ident) => {
+        (|app: &Arc<App>, _st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+            (vec![$f(app, a)], vec![])
+        }) as Handler
+    };
+    ($f:ident, $($flag:expr),+) => {
+        (|app: &Arc<App>, _st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+            (vec![$f(app, a, $($flag),+)], vec![])
+        }) as Handler
+    };
+    (state $f:ident) => {
+        (|app: &Arc<App>, st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+            ($f(app, st, a), vec![])
+        }) as Handler
+    };
+    (state $f:ident, $($flag:expr),+) => {
+        (|app: &Arc<App>, st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+            (vec![$f(app, st, a, $($flag),+)], vec![])
+        }) as Handler
+    };
+    // Handlers that produce journal chunks themselves (EVAL family).
+    (log $f:ident) => {
+        (|app: &Arc<App>, _st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+            $f(app, a)
+        }) as Handler
+    };
+}
+
+/// Single source of truth for command names + arity. Unknown commands and
+/// arity violations are rejected here — including at MULTI queue time, which
+/// is what makes EXECABORT exact.
+static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, CommandDef>> =
+    std::sync::LazyLock::new(|| {
+        let mut m = std::collections::HashMap::new();
+        let mut def = |name: &'static str, min: usize, max: Option<usize>, run: Handler| {
+            m.insert(name, CommandDef { min, max, run });
+        };
+        def(
+            "PING",
+            0,
+            Some(1),
+            (|_app: &Arc<App>, st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+                (vec![ping(a, st.subscribed())], vec![])
+            }) as Handler,
+        );
+        def(
+            "ECHO",
+            1,
+            Some(1),
+            (|_app: &Arc<App>, _st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+                (vec![echo(a)], vec![])
+            }) as Handler,
+        );
+        def("SET", 2, None, h!(set));
+        def("GET", 1, Some(1), h!(get));
+        def("STRLEN", 1, Some(1), h!(strlen));
+        def("DEL", 1, None, h!(del));
+        def("EXISTS", 1, None, h!(exists));
+        def("EXPIRE", 2, Some(2), h!(expire, false));
+        def("PEXPIRE", 2, Some(2), h!(expire, true));
+        def("EXPIREAT", 2, Some(2), h!(expireat, false));
+        def("PEXPIREAT", 2, Some(2), h!(expireat, true));
+        def("TTL", 1, Some(1), h!(ttl, false));
+        def("PTTL", 1, Some(1), h!(ttl, true));
+        def("PERSIST", 1, Some(1), h!(persist));
+        def("TYPE", 1, Some(1), h!(type_cmd));
+        def("INCR", 1, Some(1), h!(incr, 1));
+        def("DECR", 1, Some(1), h!(incr, -1));
+        def("INCRBY", 2, Some(2), h!(incrby, true));
+        def("DECRBY", 2, Some(2), h!(incrby, false));
+        def("LPUSH", 2, None, h!(push_list, true));
+        def("RPUSH", 2, None, h!(push_list, false));
+        def("LPOP", 1, Some(2), h!(pop_list, true));
+        def("RPOP", 1, Some(2), h!(pop_list, false));
+        def("LLEN", 1, Some(1), h!(llen));
+        def("LRANGE", 3, Some(3), h!(lrange));
+        def("LINDEX", 2, Some(2), h!(lindex));
+        def("LSET", 3, Some(3), h!(lset));
+        def("LTRIM", 3, Some(3), h!(ltrim));
+        def("LPOS", 2, Some(8), h!(lpos));
+        def("LMOVE", 4, Some(4), h!(lmove));
+        def("RPOPLPUSH", 2, Some(2), h!(rpoplpush));
+        def("BLPOP", 2, None, h!(blpop_sync, true));
+        def("BRPOP", 2, None, h!(blpop_sync, false));
+        def("BLMOVE", 5, Some(5), h!(blmove_sync));
+        def("BRPOPLPUSH", 3, Some(3), h!(brpoplpush_sync));
+        def("BZPOPMIN", 2, None, h!(bzpop_sync, true));
+        def("BZPOPMAX", 2, None, h!(bzpop_sync, false));
+        def("HSET", 3, None, h!(hset));
+        def("HSETNX", 3, Some(3), h!(hsetnx));
+        def("HGET", 2, Some(2), h!(hget));
+        def("HMGET", 2, None, h!(hmget));
+        def("HDEL", 2, None, h!(hdel));
+        def("HEXISTS", 2, Some(2), h!(hexists));
+        def("HLEN", 1, Some(1), h!(hlen));
+        def("HGETALL", 1, Some(1), h!(hgetall));
+        def("HKEYS", 1, Some(1), h!(hkeys));
+        def("HVALS", 1, Some(1), h!(hvals));
+        def("HSTRLEN", 2, Some(2), h!(hstrlen));
+        def("HINCRBY", 3, Some(3), h!(hincrby));
+        def("HINCRBYFLOAT", 3, Some(3), h!(hincrbyfloat));
+        def("SADD", 2, None, h!(sadd));
+        def("SREM", 2, None, h!(srem));
+        def("SMEMBERS", 1, Some(1), h!(smembers));
+        def("SISMEMBER", 2, Some(2), h!(sismember));
+        def("SMISMEMBER", 2, None, h!(smismember));
+        def("SCARD", 1, Some(1), h!(scard));
+        def("SRANDMEMBER", 1, Some(2), h!(srandmember));
+        def("SPOP", 1, Some(2), h!(spop));
+        def("SUNION", 1, None, h!(set_op, daikon_core::SetOp::Union));
+        def("SINTER", 1, None, h!(set_op, daikon_core::SetOp::Inter));
+        def("SDIFF", 1, None, h!(set_op, daikon_core::SetOp::Diff));
+        def(
+            "SUNIONSTORE",
+            2,
+            None,
+            h!(set_op_store, daikon_core::SetOp::Union),
+        );
+        def(
+            "SINTERSTORE",
+            2,
+            None,
+            h!(set_op_store, daikon_core::SetOp::Inter),
+        );
+        def(
+            "SDIFFSTORE",
+            2,
+            None,
+            h!(set_op_store, daikon_core::SetOp::Diff),
+        );
+        def("ZADD", 3, None, h!(zadd));
+        def("ZSCORE", 2, Some(2), h!(zscore));
+        def("ZMSCORE", 2, None, h!(zmscore));
+        def("ZRANK", 2, Some(2), h!(zrank, false));
+        def("ZREVRANK", 2, Some(2), h!(zrank, true));
+        def("ZCARD", 1, Some(1), h!(zcard));
+        def("ZREM", 2, None, h!(zrem));
+        def("ZINCRBY", 3, Some(3), h!(zincrby));
+        def("ZPOPMIN", 1, Some(2), h!(zpop, true));
+        def("ZPOPMAX", 1, Some(2), h!(zpop, false));
+        def("ZCOUNT", 3, Some(3), h!(zcount));
+        def("ZRANGE", 3, Some(4), h!(zrange, false));
+        def("ZREVRANGE", 3, Some(4), h!(zrange, true));
+        def("ZRANGEBYSCORE", 3, Some(7), h!(zrangebyscore));
+        def("SETBIT", 3, Some(3), h!(setbit));
+        def("GETBIT", 2, Some(2), h!(getbit));
+        def("BITCOUNT", 1, Some(4), h!(bitcount));
+        def("BITOP", 3, None, h!(bitop));
+        def("BITPOS", 2, Some(5), h!(bitpos));
+        def("XADD", 2, None, h!(xadd));
+        def("XLEN", 1, Some(1), h!(xlen));
+        def("XRANGE", 3, Some(5), h!(xrange, false));
+        def("XREVRANGE", 3, Some(5), h!(xrange, true));
+        def("XREAD", 2, None, h!(xread));
+        def("XDEL", 2, None, h!(xdel));
+        def("XTRIM", 2, None, h!(xtrim));
+        def("SAVE", 0, Some(0), h!(save));
+        def("BGSAVE", 0, Some(0), h!(bgsave));
+        def("BGREWRITEAOF", 0, Some(0), h!(bgrewriteaof));
+        def("LASTSAVE", 0, Some(0), h!(lastsave));
+        def("SUBSCRIBE", 1, None, h!(state subscribe_cmd));
+        def("UNSUBSCRIBE", 0, None, h!(state unsubscribe_cmd));
+        def("PSUBSCRIBE", 1, None, h!(state psubscribe_cmd));
+        def("PUNSUBSCRIBE", 0, None, h!(state punsubscribe_cmd));
+        def("PUBLISH", 2, Some(2), h!(publish));
+        def("PUBSUB", 1, None, h!(pubsub_cmd));
+        def("SCRIPT", 1, None, h!(script_cmd));
+        def("EVAL", 2, None, h!(log eval_cmd));
+        def("EVALSHA", 2, None, h!(log evalsha_cmd));
+        def(
+            "DBSIZE",
+            0,
+            Some(0),
+            (|app: &Arc<App>, _st: &mut ConnState, _a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+                (vec![Frame::Integer(app.db.dbsize() as i64)], vec![])
+            }) as Handler,
+        );
+        def(
+            "FLUSHDB",
+            0,
+            Some(0),
+            (|app: &Arc<App>, _st: &mut ConnState, _a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+                app.db.flush();
+                (vec![Frame::Simple("OK".into())], vec![])
+            }) as Handler,
+        );
+        def(
+            "FLUSHALL",
+            0,
+            Some(0),
+            (|app: &Arc<App>, _st: &mut ConnState, _a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+                app.db.flush();
+                (vec![Frame::Simple("OK".into())], vec![])
+            }) as Handler,
+        );
+        let stub =
+            (|_app: &Arc<App>, _st: &mut ConnState, _a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+                (vec![Frame::Array(vec![])], vec![])
+            }) as Handler;
+        def("COMMAND", 0, None, stub);
+        def("CONFIG", 0, None, stub);
+        def("CLIENT", 0, None, stub);
+        m
+    });
+
+// ---------- Transactions (MULTI/EXEC/DISCARD/WATCH) ----------
+
+fn multi(state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    if !args.is_empty() {
+        return (
+            vec![Frame::Error(
+                "ERR wrong number of arguments for 'multi' command".into(),
+            )],
+            vec![],
+        );
+    }
+    if state.in_multi() {
+        return (
+            vec![Frame::Error("MULTI calls can not be nested".into())],
+            vec![],
+        );
+    }
+    state.txn_queue = Some(Vec::new());
+    state.txn_dirty = false;
+    (vec![Frame::Simple("OK".into())], vec![])
+}
+
+fn discard(state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
+    if !state.in_multi() {
+        return (vec![Frame::Error("DISCARD without MULTI".into())], vec![]);
+    }
+    state.txn_queue = None;
+    state.txn_dirty = false;
+    state.watched.clear();
+    (vec![Frame::Simple("OK".into())], vec![])
+}
+
+fn watch(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    if args.is_empty() {
+        return (
+            vec![Frame::Error(
+                "ERR wrong number of arguments for 'watch' command".into(),
+            )],
+            vec![],
+        );
+    }
+    if state.in_multi() {
+        return (
+            vec![Frame::Error("WATCH inside MULTI is not allowed".into())],
+            vec![],
+        );
+    }
+    for f in args {
+        let Some(key) = (match f {
+            Frame::Bulk(b) => Some(b.clone()),
+            _ => None,
+        }) else {
+            return (
+                vec![Frame::Error(
+                    "ERR wrong number of arguments for 'watch' command".into(),
+                )],
+                vec![],
+            );
+        };
+        let fp = app.db.fingerprint(&key);
+        if let Some(pos) = state.watched.iter().position(|(k, _)| k == &key) {
+            state.watched[pos].1 = fp;
+        } else {
+            state.watched.push((key, fp));
+        }
+    }
+    (vec![Frame::Simple("OK".into())], vec![])
+}
+
+fn unwatch(state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
+    state.watched.clear();
+    (vec![Frame::Simple("OK".into())], vec![])
+}
+
+fn exec_txn(app: &Arc<App>, state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
+    let Some(queue) = state.txn_queue.take() else {
+        return (vec![Frame::Error("EXEC without MULTI".into())], vec![]);
+    };
+    if state.txn_dirty {
+        state.txn_dirty = false;
+        state.watched.clear();
+        return (
+            vec![Frame::Error(
+                "EXECABORT Transaction discarded because of previous errors.".into(),
+            )],
+            vec![],
+        );
+    }
+    // Atomic drain under the exclusive guard: no other writer (or script)
+    // can interleave, and WATCH fingerprints are checked inside.
+    let _guard = app.atomic_lock.write();
+    for (key, recorded) in &state.watched {
+        if app.db.fingerprint(key) != *recorded {
+            state.watched.clear();
+            return (vec![Frame::NullArray], vec![]);
+        }
+    }
+    state.watched.clear();
+    let mut replies = Vec::with_capacity(queue.len());
+    let mut logs = Vec::new();
+    for args in queue {
+        let (mut r, mut l) = dispatch_frame(app, state, args);
+        replies.append(&mut r);
+        logs.append(&mut l);
+    }
+    (vec![Frame::Array(replies)], logs)
+}
+
+pub(crate) fn arg_bulk(f: &Frame) -> Option<Bytes> {
     match f {
         Frame::Bulk(b) => Some(b.clone()),
         Frame::Simple(s) | Frame::Error(s) => Some(Bytes::from(s.clone().into_bytes())),
@@ -186,11 +483,19 @@ fn arg_bulk(f: &Frame) -> Option<Bytes> {
     }
 }
 
-fn ping(args: &[Frame]) -> Frame {
-    match args.first() {
-        None => Frame::Simple("PONG".into()),
-        Some(m) => m.clone(), // PING <msg> echoes the message
+fn ping(args: &[Frame], subscribed: bool) -> Frame {
+    if !subscribed {
+        return match args.first() {
+            None => Frame::Simple("PONG".into()),
+            Some(m) => m.clone(), // PING <msg> echoes the message
+        };
     }
+    // Subscribed mode: array form ["pong", msg-or-empty].
+    let msg = match args.first() {
+        Some(Frame::Bulk(b)) => Frame::Bulk(b.clone()),
+        _ => Frame::Bulk(Bytes::new()),
+    };
+    Frame::Array(vec![Frame::Bulk(Bytes::from_static(b"pong")), msg])
 }
 
 fn echo(args: &[Frame]) -> Frame {
@@ -244,15 +549,15 @@ fn set(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-fn parse_u64(b: &Bytes) -> Option<u64> {
+pub(crate) fn parse_u64(b: &Bytes) -> Option<u64> {
     std::str::from_utf8(b).ok()?.trim().parse().ok()
 }
 
-fn parse_i64(b: &Bytes) -> Option<i64> {
+pub(crate) fn parse_i64(b: &Bytes) -> Option<i64> {
     std::str::from_utf8(b).ok()?.trim().parse().ok()
 }
 
-fn db_err(e: DbError) -> Frame {
+pub(crate) fn db_err(e: DbError) -> Frame {
     Frame::Error(e.to_string())
 }
 
@@ -445,8 +750,13 @@ fn push_list(app: &Arc<App>, args: &[Frame], left: bool) -> Frame {
     ) else {
         return Frame::Error("ERR wrong number of arguments".into());
     };
-    match app.db.push_list(key, vals, left) {
-        Ok(n) => Frame::Integer(n as i64),
+    let pushed = vals.len();
+    match app.db.push_list(key.clone(), vals, left) {
+        Ok(n) => {
+            app.blockers
+                .wake(crate::blockers::WaitKind::List, &key, pushed);
+            Frame::Integer(n as i64)
+        }
         Err(e) => db_err(e),
     }
 }
@@ -472,6 +782,126 @@ fn pop_list(app: &Arc<App>, args: &[Frame], left: bool) -> Frame {
             }
         }
     }
+}
+
+// ---------- Blocking commands, synchronous non-blocking form ----------
+// Used when blocking commands run where waiting is impossible (inside MULTI
+// drain): single pop attempt, empty -> NullArray (matches Redis/Valkey).
+
+fn parse_block_timeout(args: &[Frame]) -> Option<()> {
+    let raw = args.last().and_then(arg_bulk)?;
+    let s = std::str::from_utf8(&raw).ok()?.trim();
+    let secs: f64 = s.parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some(())
+}
+
+fn timeout_float_err(args: &[Frame]) -> Frame {
+    let raw = args.last().and_then(arg_bulk);
+    let bad_float = raw
+        .as_ref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(|s| s.trim().parse::<f64>().is_err())
+        .unwrap_or(true);
+    if bad_float {
+        Frame::Error("ERR timeout is not a float or out of range".into())
+    } else {
+        Frame::Error("ERR timeout is negative".into())
+    }
+}
+
+fn blpop_sync(app: &Arc<App>, args: &[Frame], left: bool) -> Frame {
+    if args.len() < 2 {
+        return Frame::Error("ERR wrong number of arguments".into());
+    }
+    let keys: Vec<Bytes> = args[..args.len() - 1].iter().filter_map(arg_bulk).collect();
+    if keys.len() + 1 != args.len() || parse_block_timeout(&args[args.len() - 1..]).is_none() {
+        // Distinguish arity from bad timeout like the async path does.
+        if keys.len() + 1 != args.len() {
+            return Frame::Error("ERR wrong number of arguments".into());
+        }
+        return timeout_float_err(&args[args.len() - 1..]);
+    }
+    for k in &keys {
+        match app.db.pop_list(k, left, 1) {
+            Ok(Some(mut v)) => {
+                let el = v.pop().unwrap();
+                return Frame::Array(vec![Frame::Bulk(k.clone()), Frame::Bulk(el)]);
+            }
+            Ok(None) => continue,
+            Err(e) => return db_err(e),
+        }
+    }
+    Frame::NullArray
+}
+
+fn blmove_sync(app: &Arc<App>, args: &[Frame]) -> Frame {
+    if args.len() != 5 {
+        return Frame::Error("ERR wrong number of arguments for 'blmove' command".into());
+    }
+    let (Some(src), Some(dst), Some(from), Some(to)) = (
+        arg_bulk(&args[0]),
+        arg_bulk(&args[1]),
+        parse_side(&args[2]),
+        parse_side(&args[3]),
+    ) else {
+        return Frame::Error("ERR syntax error".into());
+    };
+    if parse_block_timeout(&args[4..]).is_none() {
+        return timeout_float_err(&args[4..]);
+    }
+    match app.db.lmove(&src, &dst, from, to) {
+        Ok(Some(b)) => Frame::Bulk(b),
+        Ok(None) => Frame::NullArray,
+        Err(e) => db_err(e),
+    }
+}
+
+fn brpoplpush_sync(app: &Arc<App>, args: &[Frame]) -> Frame {
+    if args.len() != 3 {
+        return Frame::Error("ERR wrong number of arguments for 'brpoplpush' command".into());
+    }
+    let (Some(src), Some(dst)) = (arg_bulk(&args[0]), arg_bulk(&args[1])) else {
+        return Frame::Error("ERR syntax error".into());
+    };
+    if parse_block_timeout(&args[2..]).is_none() {
+        return timeout_float_err(&args[2..]);
+    }
+    match app.db.lmove(&src, &dst, false, true) {
+        Ok(Some(b)) => Frame::Bulk(b),
+        Ok(None) => Frame::NullArray,
+        Err(e) => db_err(e),
+    }
+}
+
+fn bzpop_sync(app: &Arc<App>, args: &[Frame], min: bool) -> Frame {
+    if args.len() < 2 {
+        return Frame::Error("ERR wrong number of arguments".into());
+    }
+    let keys: Vec<Bytes> = args[..args.len() - 1].iter().filter_map(arg_bulk).collect();
+    if keys.len() + 1 != args.len() || parse_block_timeout(&args[args.len() - 1..]).is_none() {
+        if keys.len() + 1 != args.len() {
+            return Frame::Error("ERR wrong number of arguments".into());
+        }
+        return timeout_float_err(&args[args.len() - 1..]);
+    }
+    for k in &keys {
+        match app.db.zpop(k, min, 1) {
+            Ok(v) if !v.is_empty() => {
+                let (m, s) = v.into_iter().next().unwrap();
+                return Frame::Array(vec![
+                    Frame::Bulk(k.clone()),
+                    Frame::Bulk(m),
+                    Frame::Bulk(Bytes::from(daikon_core::format_float(s).into_bytes())),
+                ]);
+            }
+            Ok(_) => continue,
+            Err(e) => return db_err(e),
+        }
+    }
+    Frame::NullArray
 }
 
 fn llen(app: &Arc<App>, args: &[Frame]) -> Frame {
@@ -617,7 +1047,7 @@ fn lpos(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-fn parse_side(f: &Frame) -> Option<bool> {
+pub(crate) fn parse_side(f: &Frame) -> Option<bool> {
     match f {
         Frame::Bulk(b) if b.eq_ignore_ascii_case(b"LEFT") => Some(true),
         Frame::Bulk(b) if b.eq_ignore_ascii_case(b"RIGHT") => Some(false),
@@ -639,7 +1069,10 @@ fn lmove(app: &Arc<App>, args: &[Frame]) -> Frame {
         return Frame::Error("ERR syntax error".into());
     };
     match app.db.lmove(&src, &dst, from, to) {
-        Ok(Some(b)) => Frame::Bulk(b),
+        Ok(Some(b)) => {
+            app.blockers.wake(crate::blockers::WaitKind::List, &dst, 1);
+            Frame::Bulk(b)
+        }
         Ok(None) => Frame::Null,
         Err(e) => db_err(e),
     }
@@ -657,7 +1090,10 @@ fn rpoplpush(app: &Arc<App>, args: &[Frame]) -> Frame {
         return Frame::Error("ERR wrong number of arguments for 'rpoplpush' command".into());
     };
     match app.db.lmove(&src, &dst, false, true) {
-        Ok(Some(b)) => Frame::Bulk(b),
+        Ok(Some(b)) => {
+            app.blockers.wake(crate::blockers::WaitKind::List, &dst, 1);
+            Frame::Bulk(b)
+        }
         Ok(None) => Frame::Null,
         Err(e) => db_err(e),
     }
@@ -1019,7 +1455,7 @@ fn set_op_store(app: &Arc<App>, args: &[Frame], op: daikon_core::SetOp) -> Frame
 
 // ---------- Sorted sets ----------
 
-fn parse_score(b: &Bytes) -> Option<f64> {
+pub(crate) fn parse_score(b: &Bytes) -> Option<f64> {
     let s = std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok()?;
     if s.is_nan() {
         None
@@ -1109,9 +1545,14 @@ fn zadd(app: &Arc<App>, args: &[Frame]) -> Frame {
         };
         members.push((s, m));
     }
-    match app.db.zadd(key, members, opts) {
-        Ok(daikon_core::ZAddOut::Count(n)) => Frame::Integer(n as i64),
+    match app.db.zadd(key.clone(), members, opts) {
+        Ok(daikon_core::ZAddOut::Count(n)) => {
+            app.blockers
+                .wake(crate::blockers::WaitKind::ZSet, &key, n.max(1));
+            Frame::Integer(n as i64)
+        }
         Ok(daikon_core::ZAddOut::Score(s)) => {
+            app.blockers.wake(crate::blockers::WaitKind::ZSet, &key, 1);
             Frame::Bulk(Bytes::from(daikon_core::format_float(s).into_bytes()))
         }
         Err(e) => db_err(e),
@@ -1540,7 +1981,7 @@ fn format_stream_id(id: (u64, u64)) -> Bytes {
 }
 
 /// Parse "ms-seq" or "ms" (seq defaults per `end_default_max`).
-fn parse_stream_id_part(b: &Bytes, end_default_max: bool) -> Option<(u64, u64)> {
+pub(crate) fn parse_stream_id_part(b: &Bytes, end_default_max: bool) -> Option<(u64, u64)> {
     let t = std::str::from_utf8(b).ok()?.trim();
     if t == "-" {
         return Some((0, 0));
@@ -1578,7 +2019,7 @@ fn parse_xadd_id(b: &Bytes) -> Option<daikon_core::NewId> {
     }
 }
 
-fn stream_entry_frame(id: (u64, u64), fields: Vec<(Bytes, Bytes)>) -> Frame {
+pub(crate) fn stream_entry_frame(id: (u64, u64), fields: Vec<(Bytes, Bytes)>) -> Frame {
     Frame::Array(vec![
         Frame::Bulk(format_stream_id(id)),
         Frame::Array(
@@ -1667,8 +2108,12 @@ fn xadd(app: &Arc<App>, args: &[Frame]) -> Frame {
         };
         fields.push((f, v));
     }
-    match app.db.xadd(key, id, fields, trim) {
-        Ok(new_id) => Frame::Bulk(format_stream_id(new_id)),
+    match app.db.xadd(key.clone(), id, fields, trim) {
+        Ok(new_id) => {
+            app.blockers
+                .wake(crate::blockers::WaitKind::Stream, &key, 1);
+            Frame::Bulk(format_stream_id(new_id))
+        }
         Err(e) => db_err(e),
     }
 }
@@ -1733,13 +2178,21 @@ fn xrange(app: &Arc<App>, args: &[Frame], rev: bool) -> Frame {
 }
 
 /// XREAD [COUNT n] STREAMS key [key ...] id [id ...] (non-blocking only)
-fn xread(app: &Arc<App>, args: &[Frame]) -> Frame {
+/// Parsed XREAD arguments, shared by the sync handler and blocking flow.
+pub(crate) struct XReadArgs {
+    pub count: Option<usize>,
+    pub block_ms: Option<u64>,
+    pub queries: Vec<(Bytes, (u64, u64))>,
+}
+
+pub(crate) fn parse_xread(app: &Arc<App>, args: &[Frame]) -> Result<XReadArgs, Frame> {
     let mut count: Option<usize> = None;
+    let mut block_ms: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         let flag = match &args[i] {
             Frame::Bulk(b) => b.to_ascii_uppercase(),
-            _ => return Frame::Error("ERR syntax error".into()),
+            _ => return Err(Frame::Error("ERR syntax error".into())),
         };
         match flag.as_slice() {
             b"COUNT" => {
@@ -1748,71 +2201,107 @@ fn xread(app: &Arc<App>, args: &[Frame]) -> Frame {
                     .and_then(arg_bulk)
                     .and_then(|b| parse_i64(&b))
                 else {
-                    return Frame::Error("ERR syntax error".into());
+                    return Err(Frame::Error("ERR syntax error".into()));
                 };
                 if n < 0 {
-                    return Frame::Error("ERR value is not an integer or out of range".into());
+                    return Err(Frame::Error(
+                        "ERR value is not an integer or out of range".into(),
+                    ));
                 }
                 count = Some(n as usize);
                 i += 1;
             }
             b"BLOCK" => {
-                return Frame::Error(
-                    "ERR BLOCK option is not supported, use non-blocking XREAD".into(),
-                );
+                let Some(ms) = args
+                    .get(i + 1)
+                    .and_then(arg_bulk)
+                    .and_then(|b| parse_i64(&b))
+                else {
+                    return Err(Frame::Error("ERR syntax error".into()));
+                };
+                if ms < 0 {
+                    return Err(Frame::Error(
+                        "ERR value is not an integer or out of range".into(),
+                    ));
+                }
+                block_ms = Some(ms as u64);
+                i += 1;
             }
             b"STREAMS" => {
                 i += 1;
                 break;
             }
-            _ => return Frame::Error("ERR syntax error".into()),
+            _ => return Err(Frame::Error("ERR syntax error".into())),
         }
         i += 1;
     }
     let rest = &args[i..];
     if rest.is_empty() || !rest.len().is_multiple_of(2) {
-        return Frame::Error(
+        return Err(Frame::Error(
             "ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified."
                 .into(),
-        );
+        ));
     }
     let half = rest.len() / 2;
     let mut queries = Vec::with_capacity(half);
     for (k, idf) in rest[..half].iter().zip(rest[half..].iter()) {
         let (Some(k), Some(idf)) = (arg_bulk(k), arg_bulk(idf)) else {
-            return Frame::Error("ERR syntax error".into());
+            return Err(Frame::Error("ERR syntax error".into()));
         };
         // "$" = only entries added after this call: resolve to current top.
         let id = if idf.as_ref() == b"$" {
             match app.db.xlast(&k) {
                 Ok(top) => top.unwrap_or((0, 0)),
-                Err(e) => return db_err(e),
+                Err(e) => return Err(db_err(e)),
             }
         } else {
             match parse_stream_id_part(&idf, false) {
                 Some(id) => id,
-                None => return Frame::Error("ERR syntax error".into()),
+                None => return Err(Frame::Error("ERR syntax error".into())),
             }
         };
         queries.push((k, id));
     }
-    match app.db.xread(&queries, count) {
-        Ok(v) if v.is_empty() => Frame::NullArray,
-        Ok(v) => Frame::Array(
-            v.into_iter()
-                .map(|(k, entries)| {
-                    Frame::Array(vec![
-                        Frame::Bulk(k),
-                        Frame::Array(
-                            entries
-                                .into_iter()
-                                .map(|(id, f)| stream_entry_frame(id, f))
-                                .collect(),
-                        ),
-                    ])
-                })
-                .collect(),
-        ),
+    Ok(XReadArgs {
+        count,
+        block_ms,
+        queries,
+    })
+}
+
+pub(crate) fn format_xread(v: Vec<(Bytes, Vec<daikon_core::StreamEntry>)>) -> Frame {
+    if v.is_empty() {
+        return Frame::NullArray;
+    }
+    Frame::Array(
+        v.into_iter()
+            .map(|(k, entries)| {
+                Frame::Array(vec![
+                    Frame::Bulk(k),
+                    Frame::Array(
+                        entries
+                            .into_iter()
+                            .map(|(id, f)| stream_entry_frame(id, f))
+                            .collect(),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn xread(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let parsed = match parse_xread(app, args) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if parsed.block_ms.is_some() {
+        // Blocking reads run through the async path in connection.rs;
+        // the sync dispatcher only serves the non-blocking form.
+        return Frame::Error("ERR BLOCK option is not supported, use non-blocking XREAD".into());
+    }
+    match app.db.xread(&parsed.queries, parsed.count) {
+        Ok(v) => format_xread(v),
         Err(e) => db_err(e),
     }
 }
@@ -1868,5 +2357,277 @@ fn xtrim(app: &Arc<App>, args: &[Frame]) -> Frame {
     match app.db.xtrim(&key, n) {
         Ok(n) => Frame::Integer(n as i64),
         Err(e) => db_err(e),
+    }
+}
+
+// ---------- Pub/Sub ----------
+
+fn sub_confirm(kind: &'static str, name: Bytes, count: usize) -> Frame {
+    Frame::Array(vec![
+        Frame::Bulk(Bytes::from_static(kind.as_bytes())),
+        Frame::Bulk(name),
+        Frame::Integer(count as i64),
+    ])
+}
+
+fn subscribe_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Vec<Frame> {
+    subscribe(app, state, args, false)
+}
+
+fn psubscribe_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Vec<Frame> {
+    subscribe(app, state, args, true)
+}
+
+fn unsubscribe_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Vec<Frame> {
+    unsubscribe(app, state, args, false)
+}
+
+fn punsubscribe_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Vec<Frame> {
+    unsubscribe(app, state, args, true)
+}
+
+/// SUBSCRIBE / PSUBSCRIBE: one confirm frame per channel, like Redis.
+fn subscribe(app: &Arc<App>, state: &mut ConnState, args: &[Frame], pattern: bool) -> Vec<Frame> {
+    let cmd = if pattern { "psubscribe" } else { "subscribe" };
+    if args.is_empty() {
+        return vec![Frame::Error(format!(
+            "ERR wrong number of arguments for '{cmd}' command"
+        ))];
+    }
+    let mut out = Vec::with_capacity(args.len());
+    for f in args {
+        let Some(name) = arg_bulk(f) else {
+            return vec![Frame::Error(format!(
+                "ERR wrong number of arguments for '{cmd}' command"
+            ))];
+        };
+        if pattern {
+            if !state.psubs.contains(&name) {
+                state.psubs.push(name.clone());
+            }
+            app.pubsub.psubscribe(state.id, &state.tx, &name);
+            out.push(sub_confirm("psubscribe", name, state.sub_count()));
+        } else {
+            if !state.subs.contains(&name) {
+                state.subs.push(name.clone());
+            }
+            app.pubsub.subscribe(state.id, &state.tx, &name);
+            out.push(sub_confirm("subscribe", name, state.sub_count()));
+        }
+    }
+    out
+}
+
+/// UNSUBSCRIBE / PUNSUBSCRIBE: no args unsubscribes from all of that kind.
+fn unsubscribe(app: &Arc<App>, state: &mut ConnState, args: &[Frame], pattern: bool) -> Vec<Frame> {
+    let (cmd, kind) = if pattern {
+        ("punsubscribe", "punsubscribe")
+    } else {
+        ("unsubscribe", "unsubscribe")
+    };
+    let names: Vec<Bytes> = if args.is_empty() {
+        if pattern {
+            std::mem::take(&mut state.psubs)
+        } else {
+            std::mem::take(&mut state.subs)
+        }
+    } else {
+        let mut v = Vec::with_capacity(args.len());
+        for f in args {
+            let Some(name) = arg_bulk(f) else {
+                return vec![Frame::Error(format!(
+                    "ERR wrong number of arguments for '{cmd}' command"
+                ))];
+            };
+            v.push(name);
+        }
+        v
+    };
+    let mut out = Vec::with_capacity(names.len().max(1));
+    for name in names {
+        if pattern {
+            state.psubs.retain(|s| s != &name);
+            app.pubsub.punsubscribe(state.id, &name);
+        } else {
+            state.subs.retain(|s| s != &name);
+            app.pubsub.unsubscribe(state.id, &name);
+        }
+        out.push(sub_confirm(kind, name, state.sub_count()));
+    }
+    // Redis still replies (nil channel, count 0) when nothing was subscribed.
+    if out.is_empty() {
+        out.push(Frame::Array(vec![
+            Frame::Bulk(Bytes::from_static(kind.as_bytes())),
+            Frame::Null,
+            Frame::Integer(0),
+        ]));
+    }
+    out
+}
+
+fn publish(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let (Some(channel), Some(payload)) = (
+        args.first().and_then(arg_bulk),
+        args.get(1).and_then(arg_bulk),
+    ) else {
+        return Frame::Error("ERR wrong number of arguments for 'publish' command".into());
+    };
+    Frame::Integer(app.pubsub.publish(&channel, &payload) as i64)
+}
+
+/// PUBSUB CHANNELS [pattern] | NUMSUB [channel ...] | NUMPAT
+fn pubsub_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'pubsub' command".into());
+    };
+    match sub.to_ascii_uppercase().as_slice() {
+        b"CHANNELS" => {
+            let pattern = args.get(1).and_then(arg_bulk);
+            if args.len() > 2 {
+                return Frame::Error("ERR wrong number of arguments for 'pubsub' command".into());
+            }
+            let mut chans = app.pubsub.list_channels(pattern.as_deref());
+            chans.sort();
+            Frame::Array(chans.into_iter().map(Frame::Bulk).collect())
+        }
+        b"NUMSUB" => {
+            let keys: Vec<Bytes> = args[1..].iter().filter_map(arg_bulk).collect();
+            Frame::Array(
+                app.pubsub
+                    .numsub(&keys)
+                    .into_iter()
+                    .flat_map(|(k, n)| [Frame::Bulk(k), Frame::Integer(n as i64)])
+                    .collect(),
+            )
+        }
+        b"NUMPAT" => Frame::Integer(app.pubsub.numpat() as i64),
+        _ => Frame::Error("ERR Unknown PUBSUB subcommand. Try CHANNELS, NUMSUB or NUMPAT.".into()),
+    }
+}
+
+// ---------- Lua scripting ----------
+
+fn sha1_hex(s: &[u8]) -> String {
+    sha1_smol::Sha1::from(s).digest().to_string()
+}
+
+fn eval_cmd(app: &Arc<App>, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    eval_run(app, b"EVAL", args)
+}
+
+fn evalsha_cmd(app: &Arc<App>, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    eval_run(app, b"EVALSHA", args)
+}
+
+/// EVAL / EVALSHA. Caller holds the global write guard (atomicity).
+fn eval_run(app: &Arc<App>, name: &[u8], args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    let cmd_name = if name == b"EVAL" { "eval" } else { "evalsha" };
+    if args.len() < 2 {
+        return (
+            vec![Frame::Error(format!(
+                "ERR wrong number of arguments for '{cmd_name}' command"
+            ))],
+            vec![],
+        );
+    }
+    let Some(src_or_sha) = arg_bulk(&args[0]) else {
+        return (
+            vec![Frame::Error(format!(
+                "ERR wrong number of arguments for '{cmd_name}' command"
+            ))],
+            vec![],
+        );
+    };
+    let Some(numkeys) = arg_bulk(&args[1]).and_then(|b| parse_i64(&b)) else {
+        return (
+            vec![Frame::Error(
+                "ERR value is not an integer or out of range".into(),
+            )],
+            vec![],
+        );
+    };
+    if numkeys < 0 || args.len() < 2 + numkeys as usize {
+        return (
+            vec![Frame::Error(format!(
+                "ERR wrong number of arguments for '{cmd_name}' command"
+            ))],
+            vec![],
+        );
+    }
+    let n = numkeys as usize;
+    let keys: Vec<Bytes> = args[2..2 + n].iter().filter_map(arg_bulk).collect();
+    let argv: Vec<Bytes> = args[2 + n..].iter().filter_map(arg_bulk).collect();
+    if keys.len() != n || keys.len() + argv.len() + 2 != args.len() {
+        // Non-bulk frames smuggled in (only possible via crafted input).
+        return (
+            vec![Frame::Error(format!(
+                "ERR wrong number of arguments for '{cmd_name}' command"
+            ))],
+            vec![],
+        );
+    }
+    let source = if name == b"EVALSHA" {
+        let sha = String::from_utf8_lossy(&src_or_sha).to_lowercase();
+        match app.scripts.get(&sha) {
+            Some(src) => src.clone(),
+            None => {
+                return (
+                    vec![Frame::Error(
+                        "NOSCRIPT No matching script. Please use EVAL.".into(),
+                    )],
+                    vec![],
+                );
+            }
+        }
+    } else {
+        let sha = sha1_hex(&src_or_sha);
+        app.scripts
+            .entry(sha)
+            .or_insert_with(|| String::from_utf8_lossy(&src_or_sha).into_owned());
+        String::from_utf8_lossy(&src_or_sha).into_owned()
+    };
+    match crate::scripting::run_script(app, &source, keys, argv) {
+        Ok((frame, logs)) => (vec![frame], logs),
+        Err(msg) => (vec![Frame::Error(msg)], vec![]),
+    }
+}
+
+fn script_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'script' command".into());
+    };
+    match sub.to_ascii_uppercase().as_slice() {
+        b"LOAD" => {
+            let Some(src) = args.get(1).and_then(arg_bulk) else {
+                return Frame::Error("ERR wrong number of arguments for 'script' command".into());
+            };
+            let sha = sha1_hex(&src);
+            app.scripts
+                .entry(sha.clone())
+                .or_insert_with(|| String::from_utf8_lossy(&src).into_owned());
+            Frame::Bulk(Bytes::from(sha.into_bytes()))
+        }
+        b"EXISTS" => {
+            if args.len() < 2 {
+                return Frame::Error("ERR wrong number of arguments for 'script' command".into());
+            }
+            Frame::Array(
+                args[1..]
+                    .iter()
+                    .map(|f| match arg_bulk(f) {
+                        Some(s) => {
+                            let sha = String::from_utf8_lossy(&s).to_lowercase();
+                            Frame::Integer(app.scripts.contains_key(&sha) as i64)
+                        }
+                        None => Frame::Integer(0),
+                    })
+                    .collect(),
+            )
+        }
+        b"FLUSH" => {
+            app.scripts.clear();
+            Frame::Simple("OK".into())
+        }
+        _ => Frame::Error("ERR unknown subcommand, try SCRIPT HELP".into()),
     }
 }

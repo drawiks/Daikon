@@ -388,22 +388,23 @@ impl Db {
             expires_at,
         };
 
-        if opts.nx && !opts.xx {
-            if let dashmap::mapref::entry::Entry::Vacant(v) = self.map.entry(key.clone()) {
-                v.insert(entry);
-            } else {
-                return Some(false);
-            }
-        } else if opts.xx && !opts.nx {
-            if self.map.contains_key(&key) {
-                self.map.insert(key.clone(), entry);
-            } else {
-                return Some(false);
-            }
-        } else if !opts.nx && !opts.xx {
-            self.map.insert(key.clone(), entry);
-        } else {
+        if opts.nx && opts.xx {
             return None; // NX+XX rejected by caller
+        }
+        // Single entry guard throughout: no check-then-act races.
+        match self.map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                if opts.xx {
+                    return Some(false);
+                }
+                v.insert(entry);
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => {
+                if opts.nx {
+                    return Some(false);
+                }
+                o.insert(entry);
+            }
         }
         if let Some(at) = expires_at {
             self.push_expiry(&key, at);
@@ -496,36 +497,41 @@ impl Db {
 
     /// INCR/DECR family: delta may be negative. String-kind values only:
     /// containers -> WrongType, non-numeric strings -> NotInt.
-    /// TTL is preserved (Redis semantics).
+    /// TTL is preserved (Redis semantics). Atomic: read-modify-write holds
+    /// the single shard entry guard throughout (no lost updates).
     pub fn incr_by(&self, key: &[u8], delta: i64) -> DbResult<i64> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        let new = match self.map.get(&key) {
-            Some(e) => match &e.value {
-                Value::Int(n) => n + delta,
-                Value::Str(b) => {
-                    let cur: i64 = std::str::from_utf8(b)
-                        .ok()
-                        .and_then(|s| s.trim().parse().ok())
-                        .ok_or(DbError::NotInt)?;
-                    cur + delta
-                }
-                _ => return Err(DbError::WrongType),
-            },
-            None => delta,
-        };
         match self.map.entry(key) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 v.insert(Entry {
                     value: Value::Int(delta),
                     expires_at: None,
                 });
+                Ok(delta)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
-                o.get_mut().value = Value::Int(new);
+                let e = o.get_mut();
+                if e.is_expired(Self::now()) {
+                    e.value = Value::Int(delta);
+                    e.expires_at = None;
+                    return Ok(delta);
+                }
+                let new = match &e.value {
+                    Value::Int(n) => n + delta,
+                    Value::Str(b) => {
+                        let cur: i64 = std::str::from_utf8(b)
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                            .ok_or(DbError::NotInt)?;
+                        cur + delta
+                    }
+                    _ => return Err(DbError::WrongType),
+                };
+                e.value = Value::Int(new);
+                Ok(new)
             }
         }
-        Ok(new)
     }
 
     pub fn type_of(&self, key: &[u8]) -> Option<&'static str> {
@@ -961,69 +967,63 @@ impl Db {
     }
 
     /// HINCRBY: missing hash/field treated as 0. Non-numeric field -> NotInt.
+    /// Atomic: single entry guard throughout.
     pub fn hincrby(&self, key: &[u8], field: &[u8], delta: i64) -> DbResult<i64> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        let new = match self.map.get(&key) {
-            Some(e) => match &e.value {
-                Value::Hash(m) => match m.get(field) {
-                    Some(v) => {
-                        let cur: i64 = std::str::from_utf8(v)
-                            .ok()
-                            .and_then(|s| s.trim().parse().ok())
-                            .ok_or(DbError::NotInt)?;
-                        cur + delta
-                    }
-                    None => delta,
-                },
-                _ => return Err(DbError::WrongType),
-            },
-            None => delta,
-        };
-        let val = Bytes::from(new.to_string().into_bytes());
         match self.map.entry(key) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
+                let val = Bytes::from(delta.to_string().into_bytes());
                 v.insert(Entry {
                     value: Value::Hash(HashMap::from([(Bytes::copy_from_slice(field), val)])),
                     expires_at: None,
                 });
+                Ok(delta)
             }
-            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
-                Value::Hash(m) => {
-                    m.insert(Bytes::copy_from_slice(field), val);
+            dashmap::mapref::entry::Entry::Occupied(mut o) => {
+                let e = o.get_mut();
+                if e.is_expired(Self::now()) {
+                    let val = Bytes::from(delta.to_string().into_bytes());
+                    e.value = Value::Hash(HashMap::from([(Bytes::copy_from_slice(field), val)]));
+                    e.expires_at = None;
+                    return Ok(delta);
                 }
-                _ => return Err(DbError::WrongType),
-            },
+                let new = match &e.value {
+                    Value::Hash(m) => match m.get(field) {
+                        Some(v) => {
+                            let cur: i64 = std::str::from_utf8(v)
+                                .ok()
+                                .and_then(|s| s.trim().parse().ok())
+                                .ok_or(DbError::NotInt)?;
+                            cur + delta
+                        }
+                        None => delta,
+                    },
+                    _ => return Err(DbError::WrongType),
+                };
+                let val = Bytes::from(new.to_string().into_bytes());
+                match &mut e.value {
+                    Value::Hash(m) => {
+                        m.insert(Bytes::copy_from_slice(field), val);
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(new)
+            }
         }
-        Ok(new)
     }
 
     /// HINCRBYFLOAT: same but f64; result formatted Redis-style.
+    /// Atomic: single entry guard throughout.
     pub fn hincrbyfloat(&self, key: &[u8], field: &[u8], delta: f64) -> DbResult<Bytes> {
         if !delta.is_finite() {
             return Err(DbError::NotInt);
         }
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        let new = match self.map.get(&key) {
-            Some(e) => match &e.value {
-                Value::Hash(m) => match m.get(field) {
-                    Some(v) => {
-                        let cur: f64 = std::str::from_utf8(v)
-                            .ok()
-                            .and_then(|s| s.trim().parse().ok())
-                            .ok_or(DbError::NotInt)?;
-                        cur + delta
-                    }
-                    None => delta,
-                },
-                _ => return Err(DbError::WrongType),
-            },
-            None => delta,
-        };
-        let val = Bytes::from(format_float(new).into_bytes());
         match self.map.entry(key) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
+                let val = Bytes::from(format_float(delta).into_bytes());
                 v.insert(Entry {
                     value: Value::Hash(HashMap::from([(
                         Bytes::copy_from_slice(field),
@@ -1031,15 +1031,42 @@ impl Db {
                     )])),
                     expires_at: None,
                 });
+                Ok(val)
             }
-            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
-                Value::Hash(m) => {
-                    m.insert(Bytes::copy_from_slice(field), val.clone());
+            dashmap::mapref::entry::Entry::Occupied(mut o) => {
+                let e = o.get_mut();
+                if e.is_expired(Self::now()) {
+                    let val = Bytes::from(format_float(delta).into_bytes());
+                    e.value = Value::Hash(HashMap::from([(
+                        Bytes::copy_from_slice(field),
+                        val.clone(),
+                    )]));
+                    e.expires_at = None;
+                    return Ok(val);
                 }
-                _ => return Err(DbError::WrongType),
-            },
+                let new = match &e.value {
+                    Value::Hash(m) => match m.get(field) {
+                        Some(v) => {
+                            let cur: f64 = std::str::from_utf8(v)
+                                .ok()
+                                .and_then(|s| s.trim().parse().ok())
+                                .ok_or(DbError::NotInt)?;
+                            cur + delta
+                        }
+                        None => delta,
+                    },
+                    _ => return Err(DbError::WrongType),
+                };
+                let val = Bytes::from(format_float(new).into_bytes());
+                match &mut e.value {
+                    Value::Hash(m) => {
+                        m.insert(Bytes::copy_from_slice(field), val.clone());
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(val)
+            }
         }
-        Ok(val)
     }
 
     /// HSETNX: set field only if it doesn't exist. Returns 1 if set, 0 if not.
@@ -2080,6 +2107,20 @@ impl Db {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    /// Fingerprint for WATCH: (value hash, has-TTL). Computed only for watched
+    /// keys, so the hot path pays nothing. None when the key is missing/expired.
+    /// Limitation: a TTL rewrite with no value change is invisible (documented).
+    pub fn fingerprint(&self, key: &[u8]) -> Option<(u64, bool)> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        let e = self.map.get(&key)?;
+        let bytes = bincode::serialize(&e.value).ok()?;
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        Some((h.finish(), e.expires_at.is_some()))
     }
 }
 
@@ -3153,5 +3194,43 @@ mod tests {
         dst.load_entry(Bytes::from_static(b"t"), Value::Int(1), Some(10));
         std::thread::sleep(Duration::from_millis(15));
         assert_eq!(dst.get(b"t"), None);
+    }
+
+    #[test]
+    fn concurrent_incr_no_lost_updates() {
+        use std::sync::Arc;
+        let db = Arc::new(db());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..1000 {
+                    db.incr_by(b"c", 1).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(db.get(b"c"), Some(Value::Int(8000)));
+    }
+
+    #[test]
+    fn concurrent_hincr_no_lost_updates() {
+        use std::sync::Arc;
+        let db = Arc::new(db());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..500 {
+                    db.hincrby(b"h", b"n", 1).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(db.hget(b"h", b"n"), Ok(Some(Bytes::from_static(b"4000"))));
     }
 }

@@ -2,7 +2,7 @@
 
 High-performance Redis-compatible in-memory key-value store written in Rust.
 
-## Status (Phase 2 — Data Types)
+## Status (Phase 4 — Pub/Sub, Transactions, Blocking, Lua)
 
 - RESP2 protocol: parser + encoder, inline commands, pipelining
 - Sharded concurrent storage (DashMap) with lazy + active expiration
@@ -16,6 +16,13 @@ High-performance Redis-compatible in-memory key-value store written in Rust.
 - Streams (minimal): `XADD` (explicit/`*`/`ms-*` IDs, MAXLEN/MINID), `XLEN`, `XRANGE`, `XREVRANGE`, `XREAD` (non-blocking, COUNT), `XDEL`, `XTRIM`
 - Persistence: forkless RDB (`SAVE`/`BGSAVE`/`LASTSAVE`, save-points, CRC32 records, corrupt snapshot refuses startup) + AOF (`appendfsync` always/everysec/no, relative TTLs journaled as absolute `PEXPIREAT`, torn tail truncated, `BGREWRITEAOF` + auto-rewrite)
 - Crash recovery: SIGKILL-tested (201 keys + TTL survive `kill -9` + restart)
+- Concurrency: per-command atomicity via sharded entry guards (no lost
+  updates under parallel INCRBY — stress-tested); global RwLock makes
+  `MULTI`/`EXEC` and Lua scripts atomic without a transaction manager
+- Pub/Sub: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB`, `QUIT`, array-form `PING` in subscribe mode
+- Transactions: `MULTI`, `EXEC` (incl. `EXECABORT` on queue-time errors), `DISCARD`, `WATCH`/`UNWATCH` (fingerprint-based, zero hot-path cost)
+- Blocking: `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BZPOPMIN`, `BZPOPMAX`, `XREAD` with `BLOCK` (missed-wakeup-free registry, empty timeout → nil array like Valkey)
+- Lua 5.4 (vendored): `EVAL`, `EVALSHA`, `SCRIPT LOAD/EXISTS/FLUSH`, `redis.call`/`redis.pcall`, `redis.status_reply`, `KEYS`/`ARGV`, SHA1 auto-cache, instruction budget against infinite loops
 - jemalloc, tokio multi-threaded runtime, mold linker
 - Docker image (distroless), CI
 
@@ -86,8 +93,8 @@ printf 'SET key value\r\nGET key\r\n' | nc localhost 6379
 ## Roadmap
 
 1. ~~Core engine: strings + TTL~~ (done)
-2. ~~Data types: lists, sets, hashes, sorted sets, streams~~ (done; deferred: blocking ops, consumer groups, ZUNIONSTORE/ZINTERSTORE, ZRANDMEMBER, geospatial, SCAN family)
+2. ~~Data types: lists, sets, hashes, sorted sets, streams~~ (done; deferred: consumer groups, ZUNIONSTORE/ZINTERSTORE, ZRANDMEMBER, geospatial, SCAN family)
 3. ~~Persistence: forkless RDB + AOF~~ (done; deferred: hybrid RDB+AOF manifest, point-in-time BGSAVE, zstd)
-4. Pub/Sub, transactions (MULTI/EXEC), Lua
+4. ~~Pub/Sub, transactions (MULTI/EXEC), Lua, blocking ops~~ (done; deferred: keyspace notifications, `redis.error_reply`, `redis.replicate_commands`, stream consumer groups)
 5. TLS, ACL, eviction policies, cluster mode
 6. Unique features: vector search, tiered storage, WASM scripting

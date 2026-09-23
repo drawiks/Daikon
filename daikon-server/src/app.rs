@@ -20,6 +20,16 @@ pub struct App {
     pub aof_base_size: AtomicU64,
     /// AOF journal handle (None when appendonly is off). Set once at startup.
     pub aof: std::sync::Mutex<Option<daikon_persistence::AofHandle>>,
+    /// Pub/Sub broker (channels + patterns).
+    pub pubsub: crate::pubsub::Broker,
+    /// Lua script cache: sha1-hex -> source.
+    pub scripts: crate::scripting::ScriptCache,
+    /// Waker registry for blocking commands.
+    pub blockers: crate::blockers::Blockers,
+    /// Global atomicity lock: normal commands hold the shared guard, EVAL and
+    /// EXEC hold it exclusively. All critical sections are synchronous
+    /// (no .await under guard), so no deadlock is possible.
+    pub atomic_lock: parking_lot::RwLock<()>,
 }
 
 pub fn now_unix() -> u64 {
@@ -39,6 +49,10 @@ pub fn build_app(cfg: Config) -> Arc<App> {
         bgrewrite_running: AtomicBool::new(false),
         aof_base_size: AtomicU64::new(0),
         aof: std::sync::Mutex::new(None),
+        pubsub: crate::pubsub::Broker::default(),
+        scripts: crate::scripting::ScriptCache::default(),
+        blockers: crate::blockers::Blockers::default(),
+        atomic_lock: parking_lot::RwLock::new(()),
     })
 }
 
@@ -99,10 +113,12 @@ impl App {
     }
 
     async fn bgrewrite_inner(app: &Arc<Self>) -> std::io::Result<u64> {
-        let aof =
-            app.aof.lock().unwrap().clone().ok_or_else(|| {
-                std::io::Error::other("appendonly is off")
-            })?;
+        let aof = app
+            .aof
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| std::io::Error::other("appendonly is off"))?;
         let path = app.cfg.aof_path();
         let tmp = {
             let mut t = path.as_os_str().to_owned();
@@ -168,9 +184,18 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
             })?;
         for cmd in &cmds {
-            let (reply, _) =
-                crate::commands::execute(&app, daikon_protocol::Frame::Array(cmd.clone()));
-            if matches!(reply, daikon_protocol::Frame::Error(_)) {
+            // Replay runs outside any session: dummy state (AOF never holds
+            // subscribe/transaction commands, so it stays untouched).
+            let mut dummy = crate::session::ConnState::new(0);
+            let (replies, _) = crate::commands::execute(
+                &app,
+                &mut dummy,
+                daikon_protocol::Frame::Array(cmd.clone()),
+            );
+            if replies
+                .iter()
+                .any(|r| matches!(r, daikon_protocol::Frame::Error(_)))
+            {
                 tracing::error!("fatal: AOF replay failed, refusing to start");
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,

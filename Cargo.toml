@@ -19,6 +19,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 tikv-jemallocator = "0.6"
 ordered-float = { version = "4", features = ["serde"] }
+parking_lot = "0.12"
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+sha1_smol = "1"
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
 crc32fast = "1"

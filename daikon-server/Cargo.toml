@@ -14,6 +14,10 @@ daikon-protocol = { path = "../daikon-protocol" }
 daikon-core = { path = "../daikon-core" }
 daikon-persistence = { path = "../daikon-persistence" }
 bytes.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+mlua.workspace = true
+sha1_smol.workspace = true
 tokio.workspace = true
 clap.workspace = true
 tracing.workspace = true

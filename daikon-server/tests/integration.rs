@@ -1142,3 +1142,540 @@ async fn kill9_crash_recovery() {
     child2.kill().unwrap();
     child2.wait().unwrap();
 }
+
+/// Stateful RESP client: keeps one parser across calls so interleaved push
+/// messages are never lost between a command reply and the next read.
+struct Client {
+    r: tokio::net::tcp::OwnedReadHalf,
+    w: tokio::net::tcp::OwnedWriteHalf,
+    parser: Parser,
+}
+
+impl Client {
+    async fn connect(port: u16) -> Self {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (r, w) = stream.into_split();
+        Self {
+            r,
+            w,
+            parser: Parser::new(),
+        }
+    }
+
+    async fn cmd(&mut self, args: &[&str]) -> Frame {
+        let frame = Frame::Array(
+            args.iter()
+                .map(|s| Frame::Bulk(Bytes::copy_from_slice(s.as_bytes())))
+                .collect(),
+        );
+        let mut out = BytesMut::new();
+        encode(&frame, &mut out);
+        self.w.write_all(&out).await.unwrap();
+        self.next().await
+    }
+
+    async fn next(&mut self) -> Frame {
+        loop {
+            if let Some(f) = self.parser.next_frame().unwrap() {
+                return f;
+            }
+            let read = self.r.read_buf(self.parser.buffer_mut()).await.unwrap();
+            assert!(read > 0, "server closed connection");
+        }
+    }
+}
+
+fn push_parts(f: &Frame) -> Vec<Vec<u8>> {
+    match f {
+        Frame::Array(items) => items
+            .iter()
+            .map(|i| match i {
+                Frame::Bulk(b) => b.to_vec(),
+                Frame::Integer(n) => n.to_string().into_bytes(),
+                Frame::Null => b"$-1".to_vec(),
+                other => panic!("unexpected item {other:?}"),
+            })
+            .collect(),
+        other => panic!("unexpected frame {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pubsub_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+    let mut sub = Client::connect(port).await;
+    let mut pubc = Client::connect(port).await;
+
+    // SUBSCRIBE to two channels: one confirm per channel.
+    assert_eq!(
+        push_parts(&sub.cmd(&["SUBSCRIBE", "news", "tech"]).await),
+        vec![b"subscribe".to_vec(), b"news".to_vec(), b"1".to_vec()]
+    );
+    assert_eq!(
+        push_parts(&sub.next().await),
+        vec![b"subscribe".to_vec(), b"tech".to_vec(), b"2".to_vec()]
+    );
+
+    // PUBLISH reaches the subscriber; count = receivers.
+    assert_eq!(int(&pubc.cmd(&["PUBLISH", "news", "hello"]).await), 1);
+    assert_eq!(
+        push_parts(&sub.next().await),
+        vec![b"message".to_vec(), b"news".to_vec(), b"hello".to_vec()]
+    );
+    // Nobody listens here.
+    assert_eq!(int(&pubc.cmd(&["PUBLISH", "void", "x"]).await), 0);
+
+    // Pattern subscription: channel + pattern match = two deliveries.
+    assert_eq!(
+        push_parts(&sub.cmd(&["PSUBSCRIBE", "t*"]).await),
+        vec![b"psubscribe".to_vec(), b"t*".to_vec(), b"3".to_vec()]
+    );
+    assert_eq!(int(&pubc.cmd(&["PUBLISH", "tech", "world"]).await), 2);
+    assert_eq!(
+        push_parts(&sub.next().await),
+        vec![b"message".to_vec(), b"tech".to_vec(), b"world".to_vec()]
+    );
+    assert_eq!(
+        push_parts(&sub.next().await),
+        vec![
+            b"pmessage".to_vec(),
+            b"t*".to_vec(),
+            b"tech".to_vec(),
+            b"world".to_vec()
+        ]
+    );
+
+    // UNSUBSCRIBE one channel; pattern still delivers pmessage only.
+    assert_eq!(
+        push_parts(&sub.cmd(&["UNSUBSCRIBE", "news"]).await),
+        vec![b"unsubscribe".to_vec(), b"news".to_vec(), b"2".to_vec()]
+    );
+    assert_eq!(int(&pubc.cmd(&["PUBLISH", "tech", "again"]).await), 2);
+    assert_eq!(
+        push_parts(&sub.next().await),
+        vec![b"message".to_vec(), b"tech".to_vec(), b"again".to_vec()]
+    );
+    assert_eq!(
+        push_parts(&sub.next().await),
+        vec![
+            b"pmessage".to_vec(),
+            b"t*".to_vec(),
+            b"tech".to_vec(),
+            b"again".to_vec()
+        ]
+    );
+
+    // PING in subscribed mode uses the array form.
+    assert_eq!(
+        push_parts(&sub.cmd(&["PING"]).await),
+        vec![b"pong".to_vec(), b"".to_vec()]
+    );
+    assert_eq!(
+        push_parts(&sub.cmd(&["PING", "hey"]).await),
+        vec![b"pong".to_vec(), b"hey".to_vec()]
+    );
+
+    // Regular commands are rejected in subscribed mode.
+    assert!(s(&sub.cmd(&["GET", "k"]).await).contains("only (P|SUBSCRIBE)"));
+
+    // PUBSUB introspection from the publishing connection.
+    let chans: Vec<Vec<u8>> = push_parts(&pubc.cmd(&["PUBSUB", "CHANNELS"]).await);
+    assert!(chans.contains(&b"tech".to_vec()));
+    assert!(!chans.contains(&b"news".to_vec()));
+    assert_eq!(
+        push_parts(&pubc.cmd(&["PUBSUB", "NUMSUB", "tech", "news"]).await),
+        vec![
+            b"tech".to_vec(),
+            b"1".to_vec(),
+            b"news".to_vec(),
+            b"0".to_vec()
+        ]
+    );
+    assert_eq!(int(&pubc.cmd(&["PUBSUB", "NUMPAT"]).await), 1);
+
+    // Unsubscribe everything; PING falls back to simple form.
+    assert_eq!(
+        push_parts(&sub.cmd(&["UNSUBSCRIBE"]).await),
+        vec![b"unsubscribe".to_vec(), b"tech".to_vec(), b"1".to_vec()]
+    );
+    assert_eq!(
+        push_parts(&sub.cmd(&["PUNSUBSCRIBE"]).await),
+        vec![b"punsubscribe".to_vec(), b"t*".to_vec(), b"0".to_vec()]
+    );
+    assert_eq!(s(&sub.cmd(&["PING"]).await), "PONG");
+    assert_eq!(s(&sub.cmd(&["SET", "k", "v"]).await), "OK");
+
+    // QUIT closes with +OK.
+    assert_eq!(s(&sub.cmd(&["QUIT"]).await), "OK");
+    let mut buf = [0u8; 8];
+    use tokio::io::AsyncReadExt as _;
+    assert_eq!(sub.r.read(&mut buf).await.unwrap(), 0);
+
+    // Disconnect cleanup: dropped subscriber stops receiving.
+    drop(pubc);
+    let mut sub2 = Client::connect(port).await;
+    assert_eq!(
+        push_parts(&sub2.cmd(&["SUBSCRIBE", "solo"]).await),
+        vec![b"subscribe".to_vec(), b"solo".to_vec(), b"1".to_vec()]
+    );
+    drop(sub2);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let mut pubc2 = Client::connect(port).await;
+    assert_eq!(int(&pubc2.cmd(&["PUBLISH", "solo", "x"]).await), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_exec_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+    let mut c = Client::connect(port).await;
+
+    // Basic MULTI/EXEC collects replies in order.
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["SET", "a", "1"]).await), "QUEUED");
+    assert_eq!(s(&c.cmd(&["INCR", "a"]).await), "QUEUED");
+    assert_eq!(s(&c.cmd(&["GET", "a"]).await), "QUEUED");
+    match c.cmd(&["EXEC"]).await {
+        Frame::Array(items) => {
+            assert_eq!(items.len(), 3);
+            assert!(matches!(&items[0], Frame::Simple(s) if s == "OK"));
+            assert_eq!(items[1], Frame::Integer(2));
+            assert_eq!(items[2], Frame::Bulk(Bytes::from_static(b"2")));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Runtime errors surface per-command, no abort.
+    assert_eq!(s(&c.cmd(&["SET", "s", "v"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["INCR", "s"]).await), "QUEUED");
+    assert_eq!(s(&c.cmd(&["PING"]).await), "QUEUED");
+    match c.cmd(&["EXEC"]).await {
+        Frame::Array(items) => {
+            assert_eq!(items.len(), 2);
+            assert!(matches!(&items[0], Frame::Error(_)));
+            assert_eq!(items[1], Frame::Simple("PONG".into()));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Unknown command poisons the transaction -> EXECABORT.
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["SET", "x", "1"]).await), "QUEUED");
+    assert!(s(&c.cmd(&["BOGUS"]).await).starts_with("ERR"));
+    assert!(s(&c.cmd(&["EXEC"]).await).contains("EXECABORT"));
+    assert_eq!(bulk(&c.cmd(&["GET", "x"]).await), None); // rolled back (never ran)
+
+    // Arity error poisons too.
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["SET", "y", "1"]).await), "QUEUED");
+    assert!(s(&c.cmd(&["GET"]).await).starts_with("ERR"));
+    assert!(s(&c.cmd(&["EXEC"]).await).contains("EXECABORT"));
+    assert_eq!(bulk(&c.cmd(&["GET", "y"]).await), None);
+
+    // Errors without MULTI.
+    assert!(s(&c.cmd(&["EXEC"]).await).contains("without MULTI"));
+    assert!(s(&c.cmd(&["DISCARD"]).await).contains("without MULTI"));
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert!(s(&c.cmd(&["MULTI"]).await).contains("nested"));
+    assert_eq!(s(&c.cmd(&["DISCARD"]).await), "OK");
+    assert_eq!(bulk(&c.cmd(&["GET", "y"]).await), None);
+
+    // Empty EXEC.
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(c.cmd(&["EXEC"]).await, Frame::Array(vec![]));
+
+    // WATCH success path.
+    assert_eq!(s(&c.cmd(&["SET", "w", "1"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["WATCH", "w"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["INCR", "w"]).await), "QUEUED");
+    match c.cmd(&["EXEC"]).await {
+        Frame::Array(items) => assert_eq!(items, vec![Frame::Integer(2)]),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // WATCH abort path: concurrent write between WATCH and EXEC.
+    let mut c2 = Client::connect(port).await;
+    assert_eq!(s(&c.cmd(&["WATCH", "w"]).await), "OK");
+    assert_eq!(s(&c2.cmd(&["SET", "w", "100"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["INCR", "w"]).await), "QUEUED");
+    assert_eq!(c.cmd(&["EXEC"]).await, Frame::NullArray);
+    assert_eq!(bulk(&c.cmd(&["GET", "w"]).await), Some(b"100".to_vec()));
+
+    // UNWATCH clears.
+    assert_eq!(s(&c.cmd(&["WATCH", "w"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["UNWATCH"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["INCR", "w"]).await), "QUEUED");
+    match c.cmd(&["EXEC"]).await {
+        Frame::Array(items) => assert_eq!(items, vec![Frame::Integer(101)]),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // WATCH inside MULTI / WATCH arity.
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert!(s(&c.cmd(&["WATCH", "w"]).await).contains("inside MULTI"));
+    assert_eq!(s(&c.cmd(&["DISCARD"]).await), "OK");
+    assert!(s(&c.cmd(&["WATCH"]).await).starts_with("ERR"));
+
+    // Subscribed connections reject MULTI.
+    let mut sub = Client::connect(port).await;
+    assert_eq!(
+        push_parts(&sub.cmd(&["SUBSCRIBE", "ch"]).await),
+        vec![b"subscribe".to_vec(), b"ch".to_vec(), b"1".to_vec()]
+    );
+    assert!(s(&sub.cmd(&["MULTI"]).await).contains("only (P|SUBSCRIBE)"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocking_commands_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+
+    // Immediate pop when data is present (no blocking).
+    let mut c = Client::connect(port).await;
+    assert_eq!(int(&c.cmd(&["RPUSH", "l", "a", "b"]).await), 2);
+    assert_eq!(
+        push_parts(&c.cmd(&["BLPOP", "l", "5"]).await),
+        vec![b"l".to_vec(), b"a".to_vec()]
+    );
+    assert_eq!(
+        push_parts(&c.cmd(&["BRPOP", "l", "5"]).await),
+        vec![b"l".to_vec(), b"b".to_vec()]
+    );
+
+    // Timeout on empty list returns nil array (matches Valkey).
+    let t0 = std::time::Instant::now();
+    assert_eq!(c.cmd(&["BLPOP", "empty", "1"]).await, Frame::NullArray);
+    assert!(t0.elapsed() >= std::time::Duration::from_millis(900));
+
+    // A concurrent push wakes the blocked client with the value.
+    let mut waiter = Client::connect(port).await;
+    let mut waker = Client::connect(port).await;
+    let waiter_task = tokio::spawn(async move {
+        let r = waiter.cmd(&["BLPOP", "wlist", "10"]).await;
+        (waiter, r)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(int(&waker.cmd(&["RPUSH", "wlist", "v"]).await), 1);
+    let (_waiter, r) = tokio::time::timeout(std::time::Duration::from_secs(5), waiter_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(push_parts(&r), vec![b"wlist".to_vec(), b"v".to_vec()]);
+
+    // BLMOVE + BRPOPLPUSH.
+    assert_eq!(int(&c.cmd(&["RPUSH", "src", "1", "2"]).await), 2);
+    assert_eq!(
+        bulk(&c.cmd(&["BLMOVE", "src", "dst", "LEFT", "RIGHT", "5"]).await),
+        Some(b"1".to_vec())
+    );
+    assert_eq!(
+        bulk(&c.cmd(&["BRPOPLPUSH", "src", "dst", "5"]).await),
+        Some(b"2".to_vec())
+    );
+    assert_eq!(
+        c.cmd(&["BLMOVE", "nosuch", "dst", "LEFT", "RIGHT", "1"])
+            .await,
+        Frame::NullArray
+    );
+
+    // BZPOPMIN / BZPOPMAX.
+    assert_eq!(int(&c.cmd(&["ZADD", "z", "1", "a", "2", "b"]).await), 2);
+    assert_eq!(
+        push_parts(&c.cmd(&["BZPOPMIN", "z", "5"]).await),
+        vec![b"z".to_vec(), b"a".to_vec(), b"1".to_vec()]
+    );
+    assert_eq!(
+        push_parts(&c.cmd(&["BZPOPMAX", "z", "5"]).await),
+        vec![b"z".to_vec(), b"b".to_vec(), b"2".to_vec()]
+    );
+    assert_eq!(c.cmd(&["BZPOPMIN", "z", "1"]).await, Frame::NullArray);
+
+    // XREAD BLOCK: woken by XADD, nil on timeout.
+    assert_eq!(
+        bulk(&c.cmd(&["XADD", "s", "1-1", "f", "v"]).await),
+        Some(b"1-1".to_vec())
+    );
+    let mut xwaiter = Client::connect(port).await;
+    let xwaiter_task = tokio::spawn(async move {
+        let r = xwaiter
+            .cmd(&["XREAD", "BLOCK", "5000", "STREAMS", "s", "1-1"])
+            .await;
+        (xwaiter, r)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        bulk(&c.cmd(&["XADD", "s", "2-2", "f", "w"]).await),
+        Some(b"2-2".to_vec())
+    );
+    let (_xwaiter, r) = tokio::time::timeout(std::time::Duration::from_secs(8), xwaiter_task)
+        .await
+        .unwrap()
+        .unwrap();
+    match &r {
+        Frame::Array(streams) => {
+            assert_eq!(streams.len(), 1);
+            match &streams[0] {
+                Frame::Array(pair) => {
+                    assert!(matches!(&pair[0], Frame::Bulk(k) if k.as_ref() == b"s"))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        c.cmd(&["XREAD", "BLOCK", "200", "STREAMS", "s", "2-2"])
+            .await,
+        Frame::NullArray
+    );
+
+    // Validation errors don't block.
+    assert!(s(&c.cmd(&["BLPOP", "l"]).await).starts_with("ERR"));
+    assert!(s(&c.cmd(&["BLPOP", "l", "-1"]).await).contains("timeout"));
+    assert!(s(&c.cmd(&["BLMOVE", "a", "b", "LEFT", "RIGHT"]).await).starts_with("ERR"));
+
+    // Blocking commands queue inside MULTI and run non-blocking at EXEC.
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["BLPOP", "l", "1"]).await), "QUEUED");
+    assert_eq!(s(&c.cmd(&["RPUSH", "ml", "x"]).await), "QUEUED");
+    assert_eq!(
+        c.cmd(&["EXEC"]).await,
+        Frame::Array(vec![
+            Frame::NullArray, // empty l: non-blocking nil
+            Frame::Integer(1),
+        ])
+    );
+    // ...but unknown commands still poison.
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert!(s(&c.cmd(&["BOGUSBLPOP", "l", "1"]).await).starts_with("ERR"));
+    assert!(s(&c.cmd(&["EXEC"]).await).contains("EXECABORT"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lua_scripting_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+    let mut c = Client::connect(port).await;
+
+    // Basic EVAL with KEYS/ARGV (table return -> array).
+    let r = c
+        .cmd(&["EVAL", "return {KEYS[1],ARGV[1]}", "1", "k", "v"])
+        .await;
+    match &r {
+        Frame::Array(items) => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0], Frame::Bulk(Bytes::from_static(b"k")));
+            assert_eq!(items[1], Frame::Bulk(Bytes::from_static(b"v")));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // redis.call writes + returns; effects visible afterwards.
+    assert_eq!(
+        bulk(
+            &c.cmd(&[
+                "EVAL",
+                "return redis.call('SET', KEYS[1], ARGV[1])",
+                "1",
+                "sk",
+                "sv"
+            ])
+            .await
+        ),
+        Some(b"OK".to_vec())
+    );
+    assert_eq!(bulk(&c.cmd(&["GET", "sk"]).await), Some(b"sv".to_vec()));
+
+    // Numbers: integer passthrough, float truncation, true->1, false/nil->null.
+    assert_eq!(int(&c.cmd(&["EVAL", "return 41+1", "0"]).await), 42);
+    assert_eq!(int(&c.cmd(&["EVAL", "return 3.9", "0"]).await), 3);
+    assert_eq!(int(&c.cmd(&["EVAL", "return true", "0"]).await), 1);
+    assert_eq!(bulk(&c.cmd(&["EVAL", "return false", "0"]).await), None);
+    assert_eq!(bulk(&c.cmd(&["EVAL", "return nil", "0"]).await), None);
+
+    // redis.pcall captures errors as {err=...}, which converts to an error reply.
+    assert!(s(&c
+        .cmd(&["EVAL", "return redis.pcall('INCR', 'sk')", "0"])
+        .await)
+    .contains("not an integer"));
+    // redis.call raises: script fails with error.
+    assert!(s(&c
+        .cmd(&["EVAL", "return redis.call('INCR', 'sk')", "0"])
+        .await)
+    .starts_with("ERR:"));
+
+    // status_reply helper.
+    assert_eq!(
+        s(&c.cmd(&["EVAL", "return redis.status_reply('OK')", "0"])
+            .await),
+        "OK"
+    );
+
+    // EVALSHA / NOSCRIPT / SCRIPT LOAD / EXISTS / FLUSH.
+    assert!(s(&c
+        .cmd(&["EVALSHA", "0000000000000000000000000000000000000000", "0"])
+        .await)
+    .contains("NOSCRIPT"));
+    assert_eq!(
+        bulk(&c.cmd(&["SCRIPT", "LOAD", "return 1"]).await),
+        Some(b"e0e1f9fabfc9d4800c877a703b823ac0578ff8db".to_vec())
+    );
+    assert_eq!(
+        int(&c
+            .cmd(&["EVALSHA", "e0e1f9fabfc9d4800c877a703b823ac0578ff8db", "0"])
+            .await),
+        1
+    );
+    // EVAL auto-caches for EVALSHA.
+    assert_eq!(int(&c.cmd(&["EVAL", "return 7", "0"]).await), 7);
+    assert_eq!(
+        int(&c
+            .cmd(&["EVALSHA", "59b6ab2fbe0ee4b25733de0f62e6cda4899ef8e9", "0"])
+            .await),
+        7
+    );
+    assert_eq!(
+        arr_int(
+            &c.cmd(&[
+                "SCRIPT",
+                "EXISTS",
+                "59b6ab2fbe0ee4b25733de0f62e6cda4899ef8e9",
+                "0000000000000000000000000000000000000000"
+            ])
+            .await
+        ),
+        vec![1, 0]
+    );
+    assert_eq!(s(&c.cmd(&["SCRIPT", "FLUSH"]).await), "OK");
+    assert!(s(&c
+        .cmd(&["EVALSHA", "59b6ab2fbe0ee4b25733de0f62e6cda4899ef8e9", "0"])
+        .await)
+    .contains("NOSCRIPT"));
+
+    // Arity errors.
+    assert!(s(&c.cmd(&["EVAL", "return 1"]).await).starts_with("ERR"));
+    assert!(s(&c.cmd(&["EVAL", "return 1", "1"]).await).starts_with("ERR"));
+    assert!(s(&c.cmd(&["EVAL", "return 1", "nope"]).await).starts_with("ERR"));
+
+    // EVAL inside MULTI queues and runs atomically at EXEC (Valkey parity).
+    assert_eq!(s(&c.cmd(&["MULTI"]).await), "OK");
+    assert_eq!(
+        s(&c.cmd(&["EVAL", "return redis.call('INCR','m')", "0"]).await),
+        "QUEUED"
+    );
+    match c.cmd(&["EXEC"]).await {
+        Frame::Array(items) => assert_eq!(items, vec![Frame::Integer(1)]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(bulk(&c.cmd(&["GET", "m"]).await), Some(b"1".to_vec()));
+
+    // Infinite loop is killed by the instruction budget (fast, not hanging).
+    let t0 = std::time::Instant::now();
+    assert!(s(&c.cmd(&["EVAL", "while true do end", "0"]).await).contains("budget"));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+    // Server still alive afterwards.
+    assert_eq!(s(&c.cmd(&["PING"]).await), "PONG");
+}

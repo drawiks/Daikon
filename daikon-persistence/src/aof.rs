@@ -196,7 +196,18 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
     if matches!(reply, Frame::Null | Frame::NullArray)
         && matches!(
             name.as_slice(),
-            b"SET" | b"LMOVE" | b"RPOPLPUSH" | b"LPOP" | b"RPOP" | b"SPOP"
+            b"SET"
+                | b"LMOVE"
+                | b"RPOPLPUSH"
+                | b"LPOP"
+                | b"RPOP"
+                | b"SPOP"
+                | b"BLPOP"
+                | b"BRPOP"
+                | b"BLMOVE"
+                | b"BRPOPLPUSH"
+                | b"BZPOPMIN"
+                | b"BZPOPMAX"
         )
     {
         return None;
@@ -278,6 +289,82 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
         }
         _ if is_mutating(&name) => {
             encode_array(args, &mut out);
+            Some(out.freeze())
+        }
+        // Blocking pops journal as their effective non-blocking op
+        // (timeouts already filtered above via nil replies).
+        b"BLPOP" | b"BRPOP" => {
+            let key = match reply {
+                Frame::Array(items) => match items.first() {
+                    Some(Frame::Bulk(k)) => k.clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            encode_array(
+                &[
+                    Frame::Bulk(Bytes::from_static(if name.as_slice() == b"BLPOP" {
+                        b"LPOP".as_slice()
+                    } else {
+                        b"RPOP".as_slice()
+                    })),
+                    Frame::Bulk(key),
+                ],
+                &mut out,
+            );
+            Some(out.freeze())
+        }
+        b"BLMOVE" => {
+            // BLMOVE src dst from to timeout -> LMOVE src dst from to
+            if args.len() != 6 {
+                return None;
+            }
+            encode_array(
+                &[
+                    Frame::Bulk(Bytes::from_static(b"LMOVE")),
+                    args[1].clone(),
+                    args[2].clone(),
+                    args[3].clone(),
+                    args[4].clone(),
+                ],
+                &mut out,
+            );
+            Some(out.freeze())
+        }
+        b"BRPOPLPUSH" => {
+            // BRPOPLPUSH src dst timeout -> RPOPLPUSH src dst
+            if args.len() != 4 {
+                return None;
+            }
+            encode_array(
+                &[
+                    Frame::Bulk(Bytes::from_static(b"RPOPLPUSH")),
+                    args[1].clone(),
+                    args[2].clone(),
+                ],
+                &mut out,
+            );
+            Some(out.freeze())
+        }
+        b"BZPOPMIN" | b"BZPOPMAX" => {
+            let key = match reply {
+                Frame::Array(items) => match items.first() {
+                    Some(Frame::Bulk(k)) => k.clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            encode_array(
+                &[
+                    Frame::Bulk(Bytes::from_static(if name.as_slice() == b"BZPOPMIN" {
+                        b"ZPOPMIN".as_slice()
+                    } else {
+                        b"ZPOPMAX".as_slice()
+                    })),
+                    Frame::Bulk(key),
+                ],
+                &mut out,
+            );
             Some(out.freeze())
         }
         _ => None,
