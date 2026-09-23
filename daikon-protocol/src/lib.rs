@@ -174,16 +174,16 @@ pub fn encode(frame: &Frame, out: &mut BytesMut) {
             out.extend_from_slice(b"\r\n");
         }
         Frame::Integer(n) => {
-            out.extend_from_slice(format!(":{n}\r\n").as_bytes());
+            encode_int(b':', *n, out);
         }
         Frame::Bulk(b) => {
-            out.extend_from_slice(format!("${}\r\n", b.len()).as_bytes());
+            encode_int(b'$', b.len() as i64, out);
             out.extend_from_slice(b);
             out.extend_from_slice(b"\r\n");
         }
         Frame::Null => out.extend_from_slice(b"$-1\r\n"),
         Frame::Array(items) => {
-            out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+            encode_int(b'*', items.len() as i64, out);
             for f in items {
                 encode(f, out);
             }
@@ -192,9 +192,31 @@ pub fn encode(frame: &Frame, out: &mut BytesMut) {
     }
 }
 
-/// Encode a simple static error like `WRONGTYPE ...`.
-pub fn encode_error(err: &str, out: &mut BytesMut) {
-    encode(&Frame::Error(err.to_string()), out);
+/// Render `<prefix><digits>\r\n` straight into the output buffer.
+/// Stack-only: no allocation per frame (hot path for LRANGE/ZRANGE/etc).
+fn encode_int(prefix: u8, n: i64, out: &mut BytesMut) {
+    let mut buf = [0u8; 32];
+    // CRLF occupies the last two bytes; digits grow right-to-left before them.
+    // i64 needs at most 19 digits + sign; 32-byte scratch always suffices.
+    let mut i = buf.len() - 2;
+    buf[i] = b'\r';
+    buf[i + 1] = b'\n';
+    let mut u = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    i -= 1;
+    buf[i] = prefix;
+    out.extend_from_slice(&buf[i..]);
 }
 
 #[cfg(test)]
@@ -264,5 +286,20 @@ mod tests {
         let mut p = Parser::new();
         p.buffer_mut().extend_from_slice(&out);
         assert_eq!(p.next_frame().unwrap(), Some(f));
+    }
+
+    #[test]
+    fn encode_int_bytes() {
+        let mut out = bytes::BytesMut::new();
+        encode(&Frame::Integer(0), &mut out);
+        encode(&Frame::Integer(-42), &mut out);
+        encode(&Frame::Integer(i64::MIN), &mut out);
+        encode(&Frame::Integer(i64::MAX), &mut out);
+        encode(&Frame::Bulk(bytes::Bytes::from_static(b"")), &mut out);
+        encode(&Frame::Array(vec![]), &mut out);
+        assert_eq!(
+            &out[..],
+            b":0\r\n:-42\r\n:-9223372036854775808\r\n:9223372036854775807\r\n$0\r\n\r\n*0\r\n"
+        );
     }
 }

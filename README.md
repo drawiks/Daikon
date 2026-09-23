@@ -21,13 +21,18 @@ High-performance Redis-compatible in-memory key-value store written in Rust.
 
 | Command | rps |
 |---|---|
-| SET / GET | ~122K / ~128K |
-| LPUSH / RPUSH / LPOP | ~141K / ~148K / ~142K |
+| SET / GET | ~137K / ~145K |
+| LPUSH / RPUSH / LPOP | ~148K / ~148K / ~142K |
 | HSET | ~154K |
 | SADD / SPOP | ~155K / ~146K |
 | ZADD | ~150K |
-| LRANGE_100 / _500 | ~79K / ~25K |
+| LRANGE_100 / _500 | ~87K / ~27K |
 | SET/GET pipelined (Python client) | ~1.2M / ~1.1M |
+
+LRANGE scales with reply bytes (per-element rate rises 7.9M → 12.5M els/s and
+plateaus) — at parity with Valkey 8.1 on the same hardware (within ±5%).
+The single-threaded benchmark client saturates its own core parsing large
+replies; two parallel clients double total throughput.
 
 ## Run
 
