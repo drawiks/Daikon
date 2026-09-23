@@ -192,6 +192,14 @@ pub fn encode(frame: &Frame, out: &mut BytesMut) {
     }
 }
 
+/// Encode a command (slice of frames) as a RESP array — canonical form for AOF.
+pub fn encode_array(items: &[Frame], out: &mut BytesMut) {
+    encode_int(b'*', items.len() as i64, out);
+    for f in items {
+        encode(f, out);
+    }
+}
+
 /// Render `<prefix><digits>\r\n` straight into the output buffer.
 /// Stack-only: no allocation per frame (hot path for LRANGE/ZRANGE/etc).
 fn encode_int(prefix: u8, n: i64, out: &mut BytesMut) {

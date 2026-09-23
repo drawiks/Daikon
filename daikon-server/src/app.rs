@@ -15,6 +15,8 @@ pub struct App {
     /// Unix seconds of last successful save (LASTSAVE).
     pub last_save: AtomicU64,
     pub bgsave_running: AtomicBool,
+    /// AOF journal handle (None when appendonly is off). Set once at startup.
+    pub aof: std::sync::Mutex<Option<daikon_persistence::AofHandle>>,
 }
 
 pub fn now_unix() -> u64 {
@@ -31,6 +33,7 @@ pub fn build_app(cfg: Config) -> Arc<App> {
         dirty: AtomicU64::new(0),
         last_save: AtomicU64::new(now_unix()),
         bgsave_running: AtomicBool::new(false),
+        aof: std::sync::Mutex::new(None),
     })
 }
 
@@ -94,8 +97,48 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
         }
     }
 
-    tracing::info!("daikon ready, listening on {}", listener.local_addr()?);
+    // AOF journal: validate policy, replay the log over the RDB base, then
+    // open the writer in append mode. Replay errors are fatal (same
+    // discipline as RDB); a torn tail was already truncated with a warning.
+    if app.cfg.appendonly {
+        let policy =
+            daikon_persistence::FsyncPolicy::parse(&app.cfg.appendfsync).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid appendfsync '{}': want always|everysec|no",
+                        app.cfg.appendfsync
+                    ),
+                )
+            })?;
+        let (cmds, stats) =
+            daikon_persistence::read_commands(&app.cfg.aof_path()).map_err(|e| {
+                tracing::error!(%e, "fatal: corrupt AOF journal, refusing to start");
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+            })?;
+        for cmd in &cmds {
+            let (reply, _) =
+                crate::commands::execute(&app, daikon_protocol::Frame::Array(cmd.clone()));
+            if matches!(reply, daikon_protocol::Frame::Error(_)) {
+                tracing::error!("fatal: AOF replay failed, refusing to start");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "AOF replay failed",
+                ));
+            }
+        }
+        if stats.commands > 0 || stats.truncated_bytes > 0 {
+            tracing::info!(
+                commands = stats.commands,
+                truncated = stats.truncated_bytes,
+                "replayed AOF journal"
+            );
+        }
+        let handle = daikon_persistence::AofHandle::spawn(&app.cfg.aof_path(), policy)?;
+        *app.aof.lock().unwrap() = Some(handle);
+    }
 
+    tracing::info!("daikon ready, listening on {}", listener.local_addr()?);
     // Expiry janitor: active expiration every 100ms (Redis cadence).
     {
         let app = app.clone();

@@ -444,6 +444,31 @@ impl Db {
         }
     }
 
+    /// EXPIREAT/PEXPIREAT: absolute Unix time (ms). Past deadline deletes the key.
+    /// Returns 1 if the timeout was set (or key deleted as expired), 0 if missing.
+    pub fn expire_at(&self, key: &[u8], abs_ms: u64) -> i64 {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        if !self.map.contains_key(&key) {
+            return 0;
+        }
+        let now = now_ms();
+        if abs_ms <= now {
+            self.map.remove(&key);
+            return 1;
+        }
+        match self.map.get_mut(&key) {
+            Some(mut e) => {
+                let at = Self::now() + Duration::from_millis(abs_ms - now);
+                e.expires_at = Some(at);
+                drop(e);
+                self.push_expiry(&key, at);
+                1
+            }
+            _ => 0,
+        }
+    }
+
     /// PERSIST: remove TTL. Returns 1 on success.
     pub fn persist(&self, key: &[u8]) -> i64 {
         let key = Bytes::copy_from_slice(key);

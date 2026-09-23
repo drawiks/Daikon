@@ -10,6 +10,8 @@
 //! A truncated tail or CRC mismatch is a hard load error — RDB must never be
 //! partial (unlike AOF, which tolerates a torn tail).
 
+pub mod aof;
 pub mod rdb;
 
+pub use aof::{read_commands, translate, AofHandle, FsyncPolicy, ReplayStats};
 pub use rdb::{load, save, LoadStats, RdbError, SaveStats, RDB_VERSION};

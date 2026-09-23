@@ -18,11 +18,22 @@ pub async fn run(mut socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::R
         loop {
             match parser.next_frame() {
                 Ok(Some(frame)) => {
-                    let (reply, is_write) = crate::dispatch::execute(&app, frame);
-                    // Successful mutations bump the dirty counter (RDB save
-                    // points; AOF append hooks in here in 3c).
-                    if is_write && !matches!(reply, Frame::Error(_)) {
+                    let (reply, log) = crate::dispatch::execute(&app, frame);
+                    // Successful mutations bump dirty (save points) and feed
+                    // the AOF journal when enabled.
+                    if let Some(log) = log {
                         app.dirty.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // Clone the handle so no mutex guard crosses the await.
+                        let aof = app.aof.lock().unwrap().clone();
+                        if let Some(aof) = aof {
+                            if aof.policy() == daikon_persistence::FsyncPolicy::Always {
+                                if let Err(e) = aof.append_sync(log).await {
+                                    tracing::error!(%e, "AOF append_sync failed");
+                                }
+                            } else {
+                                aof.append(log);
+                            }
+                        }
                     }
                     encode(&reply, &mut out);
                 }

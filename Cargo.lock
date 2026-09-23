@@ -202,8 +202,10 @@ dependencies = [
  "bytes",
  "crc32fast",
  "daikon-core",
+ "daikon-protocol",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 

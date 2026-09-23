@@ -872,3 +872,73 @@ async fn persistence_save_restart() {
     // RDB file actually exists in the data dir.
     assert!(dir.path().join("dump.rdb").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aof_journal_restart() {
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: true,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "no".into(), // fast in tests; 100ms flush still applies
+    };
+
+    // Server 1: writes incl. TTL and a FAILED conditional write.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (r, w) = stream.into_split();
+    let mut conn = (r, w);
+    assert_eq!(s(&exec(&mut conn, &["SET", "k", "v"]).await), "OK");
+    assert_eq!(
+        bulk(&exec(&mut conn, &["SET", "k", "WRONG", "NX"]).await),
+        None
+    );
+    assert_eq!(int(&exec(&mut conn, &["RPUSH", "l", "a"]).await), 1);
+    assert_eq!(
+        s(&exec(&mut conn, &["SET", "t", "1", "EX", "100"]).await),
+        "OK"
+    );
+    assert_eq!(int(&exec(&mut conn, &["EXPIRE", "k", "100"]).await), 1);
+    drop(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
+
+    // AOF file holds canonical frames incl. absolute TTL.
+    let aof = std::fs::read(dir.path().join("appendonly.aof")).unwrap();
+    assert!(aof.windows(9).any(|w| w == b"PEXPIREAT"));
+
+    // Server 2 on the same dir replays the journal (server 1 is idle; only reads here).
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let stream2 = tokio::net::TcpStream::connect(("127.0.0.1", port2))
+        .await
+        .unwrap();
+    let (r2, w2) = stream2.into_split();
+    let mut conn2 = (r2, w2);
+    // Failed SET NX was never journaled: original value intact.
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["GET", "k"]).await),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(int(&exec(&mut conn2, &["LLEN", "l"]).await), 1);
+    assert!(int(&exec(&mut conn2, &["TTL", "t"]).await) > 0);
+    assert!(int(&exec(&mut conn2, &["TTL", "k"]).await) > 0);
+}

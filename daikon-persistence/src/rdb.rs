@@ -139,8 +139,15 @@ pub fn load(db: &Db, path: &Path) -> RdbResult<LoadStats> {
 }
 
 fn tmp_path(path: &Path) -> std::path::PathBuf {
+    // Unique per save (pid + sequence) so concurrent SAVE/BGSAVE never share
+    // a tmp file; last rename wins, every tmp is complete + fsync'd first.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{}", std::process::id()));
+    tmp.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::path::PathBuf::from(tmp)
 }
 

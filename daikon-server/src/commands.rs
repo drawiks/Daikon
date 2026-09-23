@@ -4,25 +4,29 @@ use daikon_core::{DbError, SetOpts, Value};
 use daikon_protocol::Frame;
 use std::sync::Arc;
 
-/// Execute one command frame, returning the RESP reply plus whether the
-/// command is mutating (drives dirty-counter and AOF when successful).
-pub fn execute(app: &Arc<App>, frame: Frame) -> (Frame, bool) {
+/// Execute one command frame, returning the RESP reply plus optional AOF
+/// journal bytes (present only for successful mutating commands).
+pub fn execute(app: &Arc<App>, frame: Frame) -> (Frame, Option<Bytes>) {
     let args = match frame {
         Frame::Array(items) => items,
         Frame::Bulk(b) => vec![Frame::Bulk(b)],
-        other => return (other, false), // inline commands (PING as simple string etc.)
+        other => return (other, None), // inline commands (PING as simple string etc.)
     };
     if args.is_empty() {
-        return (Frame::Error("ERR empty command".into()), false);
+        return (Frame::Error("ERR empty command".into()), None);
     }
-    let mut it = args.into_iter();
-    let cmd = match it.next() {
-        Some(Frame::Bulk(b)) => b,
-        _ => return (Frame::Error("ERR bad command format".into()), false),
+    let cmd = match args.first() {
+        Some(Frame::Bulk(b)) => b.clone(),
+        _ => return (Frame::Error("ERR bad command format".into()), None),
     };
-    let rest: Vec<Frame> = it.collect();
     let name = cmd.to_ascii_uppercase();
     let write = is_write_command(&name);
+    // Clone args for AOF translation before dispatch consumes them
+    // (only for mutating commands; Bytes clones are refcount bumps).
+    let log_src: Option<Vec<Frame>> = if write { Some(args.clone()) } else { None };
+    let mut it = args.into_iter();
+    it.next(); // skip command name
+    let rest: Vec<Frame> = it.collect();
 
     let reply = match name.as_slice() {
         b"PING" => ping(&rest),
@@ -33,6 +37,7 @@ pub fn execute(app: &Arc<App>, frame: Frame) -> (Frame, bool) {
         b"DEL" => del(app, &rest),
         b"EXISTS" => exists(app, &rest),
         b"EXPIRE" | b"PEXPIRE" => expire(app, &rest, /*ms*/ &*name == b"PEXPIRE"),
+        b"EXPIREAT" | b"PEXPIREAT" => expireat(app, &rest, /*ms*/ &*name == b"PEXPIREAT"),
         b"TTL" | b"PTTL" => ttl(app, &rest, /*ms*/ &*name == b"PTTL"),
         b"PERSIST" => persist(app, &rest),
         b"TYPE" => type_cmd(app, &rest),
@@ -118,7 +123,8 @@ pub fn execute(app: &Arc<App>, frame: Frame) -> (Frame, bool) {
             String::from_utf8_lossy(&name)
         )),
     };
-    (reply, write)
+    let log = log_src.and_then(|a| daikon_persistence::translate(&a, &reply));
+    (reply, log)
 }
 
 /// Mutating commands: bump the dirty counter (and feed AOF) on success.
@@ -129,6 +135,8 @@ pub fn is_write_command(name: &[u8]) -> bool {
             | b"DEL"
             | b"EXPIRE"
             | b"PEXPIRE"
+            | b"EXPIREAT"
+            | b"PEXPIREAT"
             | b"PERSIST"
             | b"INCR"
             | b"DECR"
@@ -304,6 +312,21 @@ fn expire(app: &Arc<App>, args: &[Frame], ms: bool) -> Frame {
     };
     let ttl_ms = if ms { ttl } else { ttl * 1000 };
     Frame::Integer(app.db.expire(&key, ttl_ms))
+}
+
+/// EXPIREAT key seconds | PEXPIREAT key ms (absolute Unix time).
+fn expireat(app: &Arc<App>, args: &[Frame], ms: bool) -> Frame {
+    let (Some(key), Some(ts)) = (
+        args.first().and_then(arg_bulk),
+        args.get(1).and_then(arg_bulk).and_then(|b| parse_i64(&b)),
+    ) else {
+        return Frame::Error("ERR wrong number of arguments".into());
+    };
+    if ts < 0 {
+        return Frame::Error("ERR value is not an integer or out of range".into());
+    }
+    let abs_ms = if ms { ts as u64 } else { ts as u64 * 1000 };
+    Frame::Integer(app.db.expire_at(&key, abs_ms))
 }
 
 fn ttl(app: &Arc<App>, args: &[Frame], ms: bool) -> Frame {
