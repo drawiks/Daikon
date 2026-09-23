@@ -14,6 +14,8 @@ High-performance Redis-compatible in-memory key-value store written in Rust.
 - Sorted sets: `ZADD` (NX/XX/GT/LT/CH/INCR), `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZCARD`, `ZREM`, `ZINCRBY`, `ZPOPMIN`, `ZPOPMAX`, `ZCOUNT`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`
 - Bitmaps: `SETBIT`, `GETBIT`, `BITCOUNT` (BYTE/BIT), `BITOP`, `BITPOS` (BYTE/BIT)
 - Streams (minimal): `XADD` (explicit/`*`/`ms-*` IDs, MAXLEN/MINID), `XLEN`, `XRANGE`, `XREVRANGE`, `XREAD` (non-blocking, COUNT), `XDEL`, `XTRIM`
+- Persistence: forkless RDB (`SAVE`/`BGSAVE`/`LASTSAVE`, save-points, CRC32 records, corrupt snapshot refuses startup) + AOF (`appendfsync` always/everysec/no, relative TTLs journaled as absolute `PEXPIREAT`, torn tail truncated, `BGREWRITEAOF` + auto-rewrite)
+- Crash recovery: SIGKILL-tested (201 keys + TTL survive `kill -9` + restart)
 - jemalloc, tokio multi-threaded runtime, mold linker
 - Docker image (distroless), CI
 
@@ -28,6 +30,25 @@ High-performance Redis-compatible in-memory key-value store written in Rust.
 | ZADD | ~150K |
 | LRANGE_100 / _500 | ~87K / ~27K |
 | SET/GET pipelined (Python client) | ~1.2M / ~1.1M |
+
+## Persistence benchmarks (SET, 20 conns, release)
+
+| `appendfsync` | rps | overhead |
+|---|---|---|
+| `no` | ~140K | — |
+| `everysec` (default) | ~146K | ~0 |
+| `always` | ~108K | −25% (fsync per write) |
+
+## Persistence model
+
+- RDB (`dump.rdb`): versioned envelope, bincode records, CRC32 per record,
+  tmp + fsync + atomic rename. Fuzzy snapshot (concurrent writes may
+  interleave) — no fork, no CoW stalls.
+- AOF (`appendonly.aof`): canonical RESP journal, background writer task,
+  group commit on `everysec`. Restart order: RDB base, then AOF tail.
+- Differences from Redis (deliberate): torn AOF tail is truncated with a
+  warning instead of refusing startup; RDB format is Daikon-specific
+  (protocol-level compatibility only).
 
 LRANGE scales with reply bytes (per-element rate rises 7.9M → 12.5M els/s and
 plateaus) — at parity with Valkey 8.1 on the same hardware (within ±5%).
@@ -66,7 +87,7 @@ printf 'SET key value\r\nGET key\r\n' | nc localhost 6379
 
 1. ~~Core engine: strings + TTL~~ (done)
 2. ~~Data types: lists, sets, hashes, sorted sets, streams~~ (done; deferred: blocking ops, consumer groups, ZUNIONSTORE/ZINTERSTORE, ZRANDMEMBER, geospatial, SCAN family)
-3. Persistence: forkless RDB snapshots + AOF with fsync policies
+3. ~~Persistence: forkless RDB + AOF~~ (done; deferred: hybrid RDB+AOF manifest, point-in-time BGSAVE, zstd)
 4. Pub/Sub, transactions (MULTI/EXEC), Lua
 5. TLS, ACL, eviction policies, cluster mode
 6. Unique features: vector search, tiered storage, WASM scripting

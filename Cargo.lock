@@ -226,6 +226,7 @@ dependencies = [
  "daikon-core",
  "daikon-persistence",
  "daikon-protocol",
+ "libc",
  "tempfile",
  "tikv-jemallocator",
  "tokio",

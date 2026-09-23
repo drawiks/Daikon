@@ -42,6 +42,18 @@ pub struct Config {
     /// AOF fsync policy: always, everysec, no
     #[arg(long, default_value = "everysec", env = "DAIKON_APPENDFSYNC")]
     pub appendfsync: String,
+
+    /// Auto-rewrite: min AOF size in bytes
+    #[arg(long, default_value_t = 64 * 1024 * 1024, env = "DAIKON_AUTO_AOF_REWRITE_MIN_SIZE")]
+    pub auto_aof_rewrite_min_size: u64,
+
+    /// Auto-rewrite: growth percentage over base size
+    #[arg(
+        long,
+        default_value_t = 100,
+        env = "DAIKON_AUTO_AOF_REWRITE_PERCENTAGE"
+    )]
+    pub auto_aof_rewrite_percentage: u64,
 }
 
 impl Config {

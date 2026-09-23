@@ -38,6 +38,14 @@ enum WriterMsg {
         data: Bytes,
         ack: Option<oneshot::Sender<io::Result<()>>>,
     },
+    /// Flush + fsync current file (server is about to rename a rewrite over the path).
+    PrepareSwap {
+        ack: oneshot::Sender<io::Result<()>>,
+    },
+    /// Reopen the path in append mode (after the server renamed the rewrite).
+    ResumeSwap {
+        ack: oneshot::Sender<io::Result<()>>,
+    },
 }
 
 /// Handle to the background AOF writer. Cloneable; dropped handle flushes on shutdown.
@@ -80,6 +88,28 @@ impl AofHandle {
     pub fn policy(&self) -> FsyncPolicy {
         self.policy
     }
+
+    async fn roundtrip(
+        &self,
+        mk: impl FnOnce(oneshot::Sender<io::Result<()>>) -> WriterMsg,
+    ) -> io::Result<()> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let _ = self.tx.send(mk(ack_tx));
+        ack_rx.await.unwrap_or(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "AOF writer gone",
+        )))
+    }
+
+    /// Flush + fsync the current journal (server will rename a rewrite over the path).
+    pub async fn prepare_swap(&self) -> io::Result<()> {
+        self.roundtrip(|ack| WriterMsg::PrepareSwap { ack }).await
+    }
+
+    /// Reopen the journal path after the server renamed the rewrite into place.
+    pub async fn resume_swap(&self) -> io::Result<()> {
+        self.roundtrip(|ack| WriterMsg::ResumeSwap { ack }).await
+    }
 }
 
 async fn writer_task(
@@ -114,6 +144,21 @@ async fn writer_task(
                         } else if let Err(e) = res {
                             tracing::error!(path = %path.display(), %e, "AOF write failed");
                         }
+                    }
+                    WriterMsg::PrepareSwap { ack } => {
+                        let res = out.flush().and_then(|_| out.get_ref().sync_all());
+                        let _ = ack.send(res);
+                    }
+                    WriterMsg::ResumeSwap { ack } => {
+                        // Open the (just-renamed) path; keep the old fd on failure.
+                        let res = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .map(|f| {
+                                out = std::io::BufWriter::with_capacity(64 * 1024, f);
+                            });
+                        let _ = ack.send(res);
                     }
                 }
             }

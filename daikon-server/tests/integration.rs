@@ -27,6 +27,8 @@ async fn spawn_server_with_cfg(
         appendonly: false,
         appendfilename: "appendonly.aof".into(),
         appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: 64 * 1024 * 1024,
+        auto_aof_rewrite_percentage: 100,
     });
     tokio::spawn(daikon_server::app::serve_on(
         listener,
@@ -811,6 +813,8 @@ async fn persistence_save_restart() {
         appendonly: false,
         appendfilename: "appendonly.aof".into(),
         appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: 64 * 1024 * 1024,
+        auto_aof_rewrite_percentage: 100,
     };
     tokio::spawn(daikon_server::app::serve_on(
         listener,
@@ -889,6 +893,8 @@ async fn aof_journal_restart() {
         appendonly: true,
         appendfilename: "appendonly.aof".into(),
         appendfsync: "no".into(), // fast in tests; 100ms flush still applies
+        auto_aof_rewrite_min_size: 64 * 1024 * 1024,
+        auto_aof_rewrite_percentage: 100,
     };
 
     // Server 1: writes incl. TTL and a FAILED conditional write.
@@ -941,4 +947,198 @@ async fn aof_journal_restart() {
     assert_eq!(int(&exec(&mut conn2, &["LLEN", "l"]).await), 1);
     assert!(int(&exec(&mut conn2, &["TTL", "t"]).await) > 0);
     assert!(int(&exec(&mut conn2, &["TTL", "k"]).await) > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bgrewriteaof_compacts_and_keeps_serving() {
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: true,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "no".into(),
+        auto_aof_rewrite_min_size: u64::MAX, // disable auto-rewrite in this test
+        auto_aof_rewrite_percentage: 100,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (r, w) = stream.into_split();
+    let mut conn = (r, w);
+
+    // Redundant history: overwrite the same key many times.
+    for i in 0..50 {
+        let v = format!("v{i}");
+        assert_eq!(s(&exec(&mut conn, &["SET", "k", &v]).await), "OK");
+    }
+    assert_eq!(int(&exec(&mut conn, &["RPUSH", "l", "a", "b"]).await), 2);
+    assert_eq!(int(&exec(&mut conn, &["ZADD", "z", "1", "m"]).await), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = std::fs::metadata(dir.path().join("appendonly.aof"))
+        .unwrap()
+        .len();
+    assert!(before > 500, "journal should hold redundant history");
+
+    assert_eq!(
+        s(&exec(&mut conn, &["BGREWRITEAOF"]).await),
+        "Background append only file rewriting started"
+    );
+    // Second call while running (or just finished) is also fine; poll until compact.
+    let mut after = before;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        after = std::fs::metadata(dir.path().join("appendonly.aof"))
+            .unwrap()
+            .len();
+        if after < before / 2 {
+            break;
+        }
+    }
+    assert!(
+        after < before / 2,
+        "rewrite should compact 50x SET k (before={before}, after={after})"
+    );
+
+    // Server kept serving throughout (no lost writes around the swap).
+    assert_eq!(
+        s(&exec(&mut conn, &["SET", "after", "rewrite"]).await),
+        "OK"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        bulk(&exec(&mut conn, &["GET", "k"]).await),
+        Some(b"v49".to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["GET", "after"]).await),
+        Some(b"rewrite".to_vec())
+    );
+    assert_eq!(int(&exec(&mut conn, &["LLEN", "l"]).await), 2);
+    assert_eq!(
+        bulk(&exec(&mut conn, &["ZSCORE", "z", "m"]).await),
+        Some(b"1".to_vec())
+    );
+}
+
+/// Real crash recovery: real server binary, SIGKILL mid-traffic, restart on
+/// the same dir, data must survive (AOF everysec + flushed tail).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kill9_crash_recovery() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_daikon-server");
+    let dir = tempfile::tempdir().unwrap();
+
+    // Find a free port without binding it (small race accepted in tests).
+    let probe = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port: u16 = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut child = Command::new(bin)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--dir",
+            &dir.path().to_string_lossy(),
+            "--appendonly",
+            "--appendfsync",
+            "everysec",
+            "--log-level",
+            "error",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Write load.
+    let stream = loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(s) => break s,
+            Err(_) => {
+                assert!(child.try_wait().unwrap().is_none(), "server died early");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let (r, w) = stream.into_split();
+    let mut conn = (r, w);
+    for i in 0..200 {
+        let k = format!("k{i:03}");
+        assert_eq!(s(&exec(&mut conn, &["SET", &k, "v"]).await), "OK");
+    }
+    assert_eq!(
+        s(&exec(&mut conn, &["SET", "ttl", "1", "EX", "600"]).await),
+        "OK"
+    );
+    drop(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await; // everysec fsync
+
+    // SIGKILL: no Drop handlers, no flush — like a power loss.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGKILL);
+    }
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+
+    // Restart on the same dir.
+    let mut child2 = Command::new(bin)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--dir",
+            &dir.path().to_string_lossy(),
+            "--appendonly",
+            "--appendfsync",
+            "everysec",
+            "--log-level",
+            "error",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stream2 = loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(s) => break s,
+            Err(_) => {
+                assert!(
+                    child2.try_wait().unwrap().is_none(),
+                    "server died on restart"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let (r2, w2) = stream2.into_split();
+    let mut conn2 = (r2, w2);
+    for i in [0, 1, 99, 199] {
+        let k = format!("k{i:03}");
+        assert_eq!(
+            bulk(&exec(&mut conn2, &["GET", &k]).await),
+            Some(b"v".to_vec()),
+            "key {k} lost after kill -9"
+        );
+    }
+    assert_eq!(int(&exec(&mut conn2, &["DBSIZE"]).await), 201);
+    assert!(int(&exec(&mut conn2, &["TTL", "ttl"]).await) > 0);
+    drop(conn2);
+    child2.kill().unwrap();
+    child2.wait().unwrap();
 }

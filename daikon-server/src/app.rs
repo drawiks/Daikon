@@ -15,6 +15,9 @@ pub struct App {
     /// Unix seconds of last successful save (LASTSAVE).
     pub last_save: AtomicU64,
     pub bgsave_running: AtomicBool,
+    pub bgrewrite_running: AtomicBool,
+    /// AOF size at last rewrite/startup (auto-rewrite baseline).
+    pub aof_base_size: AtomicU64,
     /// AOF journal handle (None when appendonly is off). Set once at startup.
     pub aof: std::sync::Mutex<Option<daikon_persistence::AofHandle>>,
 }
@@ -33,6 +36,8 @@ pub fn build_app(cfg: Config) -> Arc<App> {
         dirty: AtomicU64::new(0),
         last_save: AtomicU64::new(now_unix()),
         bgsave_running: AtomicBool::new(false),
+        bgrewrite_running: AtomicBool::new(false),
+        aof_base_size: AtomicU64::new(0),
         aof: std::sync::Mutex::new(None),
     })
 }
@@ -72,6 +77,52 @@ impl App {
             app.bgsave_running.store(false, Ordering::SeqCst);
         });
         true
+    }
+
+    /// Trigger a background AOF rewrite. Returns false if one is already running.
+    pub fn start_bgrewrite(self: &Arc<Self>) -> bool {
+        if self.bgrewrite_running.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let app = self.clone();
+        tokio::spawn(async move {
+            match Self::bgrewrite_inner(&app).await {
+                Ok(new_size) => {
+                    app.aof_base_size.store(new_size, Ordering::Relaxed);
+                    tracing::info!(bytes = new_size, "BGREWRITEAOF complete");
+                }
+                Err(e) => tracing::error!(%e, "BGREWRITEAOF failed"),
+            }
+            app.bgrewrite_running.store(false, Ordering::SeqCst);
+        });
+        true
+    }
+
+    async fn bgrewrite_inner(app: &Arc<Self>) -> std::io::Result<u64> {
+        let aof =
+            app.aof.lock().unwrap().clone().ok_or_else(|| {
+                std::io::Error::other("appendonly is off")
+            })?;
+        let path = app.cfg.aof_path();
+        let tmp = {
+            let mut t = path.as_os_str().to_owned();
+            t.push(format!(".rewrite.{}", std::process::id()));
+            std::path::PathBuf::from(t)
+        };
+        // 1. Rewrite live state to tmp (blocking: DashMap iteration + page-cache writes).
+        let worker = app.clone();
+        let tmp2 = tmp.clone();
+        tokio::task::spawn_blocking(move || daikon_persistence::rewrite_to(&worker.db, &tmp2))
+            .await
+            .map_err(std::io::Error::other)??;
+        // 2. Writer flushes + fsyncs the old journal (appends queue in the channel meanwhile).
+        aof.prepare_swap().await?;
+        // 3. Publish the rewrite.
+        std::fs::rename(&tmp, &path)?;
+        // 4. Writer reopens the new journal; queued appends land after it.
+        aof.resume_swap().await?;
+        let new_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Ok(new_size)
     }
 }
 
@@ -135,6 +186,10 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
             );
         }
         let handle = daikon_persistence::AofHandle::spawn(&app.cfg.aof_path(), policy)?;
+        let base = std::fs::metadata(app.cfg.aof_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        app.aof_base_size.store(base, Ordering::Relaxed);
         *app.aof.lock().unwrap() = Some(handle);
     }
 
@@ -172,6 +227,25 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
                         && app.start_bgsave()
                     {
                         tracing::info!("auto BGSAVE triggered by save points");
+                    }
+                    // Auto AOF rewrite: file >= min-size and grown by percentage over base.
+                    if app.cfg.appendonly {
+                        let base = app.aof_base_size.load(Ordering::Relaxed);
+                        let min = app.cfg.auto_aof_rewrite_min_size;
+                        let pct = app.cfg.auto_aof_rewrite_percentage;
+                        if min > 0 {
+                            if let Ok(meta) = std::fs::metadata(app.cfg.aof_path()) {
+                                let cur = meta.len();
+                                let grown = if base == 0 {
+                                    cur >= min
+                                } else {
+                                    cur >= min && cur * 100 >= base * (100 + pct)
+                                };
+                                if grown && cur > base && app.start_bgrewrite() {
+                                    tracing::info!("auto BGREWRITEAOF triggered");
+                                }
+                            }
+                        }
                     }
                 }
             });

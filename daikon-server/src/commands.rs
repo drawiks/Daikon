@@ -111,6 +111,7 @@ pub fn execute(app: &Arc<App>, frame: Frame) -> (Frame, Option<Bytes>) {
         b"XTRIM" => xtrim(app, &rest),
         b"SAVE" => save(app, &rest),
         b"BGSAVE" => bgsave(app, &rest),
+        b"BGREWRITEAOF" => bgrewriteaof(app, &rest),
         b"LASTSAVE" => lastsave(app, &rest),
         b"DBSIZE" => Frame::Integer(app.db.dbsize() as i64),
         b"FLUSHDB" | b"FLUSHALL" => {
@@ -173,9 +174,6 @@ pub fn is_write_command(name: &[u8]) -> bool {
             | b"XTRIM"
             | b"FLUSHDB"
             | b"FLUSHALL"
-            | b"SAVE"
-            | b"BGSAVE"
-            | b"BGREWRITEAOF"
     )
 }
 
@@ -382,6 +380,23 @@ fn lastsave(app: &Arc<App>, args: &[Frame]) -> Frame {
         return Frame::Error("ERR wrong number of arguments for 'lastsave' command".into());
     };
     Frame::Integer(app.last_save.load(std::sync::atomic::Ordering::Relaxed) as i64)
+}
+
+fn bgrewriteaof(app: &Arc<App>, args: &[Frame]) -> Frame {
+    if !args.is_empty() {
+        return Frame::Error("ERR wrong number of arguments for 'bgrewriteaof' command".into());
+    }
+    if !app.cfg.appendonly {
+        return Frame::Error(
+            "ERR Background append-only file rewriting only works when appendonly is enabled"
+                .into(),
+        );
+    }
+    if app.start_bgrewrite() {
+        Frame::Simple("Background append only file rewriting started".into())
+    } else {
+        Frame::Error("Background append only file rewriting already in progress".into())
+    }
 }
 
 fn type_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
