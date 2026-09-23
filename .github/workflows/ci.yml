@@ -1,0 +1,42 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets
+      - name: Tests
+        run: cargo test --all
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t daikon:${{ github.sha }} .
+      - name: Smoke test container
+        run: |
+          docker run -d --rm --name daikon-smoke -p 6379:6379 daikon:${{ github.sha }}
+          sleep 2
+          printf 'PING\r\n' | timeout 5 nc 127.0.0.1 6379 | grep -q PONG && echo "smoke OK" || (echo "smoke FAIL" && docker logs daikon-smoke && exit 1)
+          docker stop daikon-smoke
+      - name: Push (main only)
+        if: github.ref == 'refs/heads/main'
+        run: echo "tag+push when registry configured"

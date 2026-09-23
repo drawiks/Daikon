@@ -1,0 +1,268 @@
+//! RESP2 protocol: streaming parser (check-then-parse, no partial allocations)
+//! and encoder.
+
+use bytes::{Buf, Bytes, BytesMut};
+use thiserror::Error;
+
+#[derive(Error, Debug, PartialEq, Eq, Clone)]
+pub enum ProtoError {
+    #[error("incomplete frame")]
+    Incomplete,
+    #[error("protocol error: {0}")]
+    Protocol(&'static str),
+}
+
+pub type ProtoResult<T> = Result<T, ProtoError>;
+
+/// RESP frame. `Bytes` payloads allow zero-copy extraction from the read buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Simple(String),
+    Error(String),
+    Integer(i64),
+    Bulk(Bytes),
+    Null,
+    Array(Vec<Frame>),
+    NullArray,
+}
+
+/// Streaming RESP2 parser over a growable read buffer.
+pub struct Parser {
+    buf: BytesMut,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Parser {
+    pub fn new() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(16 * 1024),
+        }
+    }
+
+    /// Feed from an async socket is done by the server via `buffer_mut()`.
+    pub fn buffer_mut(&mut self) -> &mut BytesMut {
+        &mut self.buf
+    }
+
+    /// Try to extract the next complete frame from the buffer.
+    pub fn next_frame(&mut self) -> ProtoResult<Option<Frame>> {
+        let mut pos = 0;
+        let frame = self.parse(&mut pos)?;
+        match frame {
+            Some(f) => {
+                self.buf.advance(pos);
+                Ok(Some(f))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn parse(&self, pos: &mut usize) -> ProtoResult<Option<Frame>> {
+        if *pos >= self.buf.len() {
+            return Ok(None);
+        }
+        match self.buf[*pos] {
+            b'+' => self.parse_line(pos).map(|s| s.map(Frame::Simple)),
+            b'-' => self.parse_line(pos).map(|s| s.map(Frame::Error)),
+            b':' => self.parse_integer(pos),
+            b'$' => self.parse_bulk(pos),
+            b'*' => self.parse_array(pos),
+            b'_' => Ok(Some(Frame::Null)), // RESP3 null (accept for compat)
+            // RESP2 inline command: raw text line, split on whitespace (telnet compat)
+            _ => self.parse_inline(pos),
+        }
+    }
+
+    fn parse_inline(&self, pos: &mut usize) -> ProtoResult<Option<Frame>> {
+        let Some(end) = find_crlf(&self.buf[*pos..]) else {
+            return Ok(None);
+        };
+        let words: Vec<Frame> = String::from_utf8_lossy(&self.buf[*pos..*pos + end])
+            .split_whitespace()
+            .map(|w| Frame::Bulk(Bytes::from(w.as_bytes().to_vec())))
+            .collect();
+        *pos += end + 2;
+        Ok(Some(Frame::Array(words)))
+    }
+
+    /// Parse a CRLF-terminated line after the type byte.
+    fn parse_line(&self, pos: &mut usize) -> ProtoResult<Option<String>> {
+        let Some(end) = find_crlf(&self.buf[*pos..]) else {
+            return Ok(None); // need more data
+        };
+        let s = String::from_utf8_lossy(&self.buf[*pos + 1..*pos + end]).into_owned();
+        *pos += end + 2;
+        Ok(Some(s))
+    }
+
+    fn parse_integer(&self, pos: &mut usize) -> ProtoResult<Option<Frame>> {
+        let Some(line) = self.parse_line(pos)? else {
+            return Ok(None);
+        };
+        let n: i64 = line
+            .parse()
+            .map_err(|_| ProtoError::Protocol("bad integer"))?;
+        Ok(Some(Frame::Integer(n)))
+    }
+
+    fn parse_bulk(&self, pos: &mut usize) -> ProtoResult<Option<Frame>> {
+        let Some(line) = self.parse_line(pos)? else {
+            return Ok(None);
+        };
+        let len: i64 = line
+            .parse()
+            .map_err(|_| ProtoError::Protocol("bad bulk length"))?;
+        if len < 0 {
+            return Ok(Some(Frame::Null));
+        }
+        let len = len as usize;
+        // data + CRLF must be present
+        if self.buf.len() < *pos + len + 2 {
+            return Ok(None);
+        }
+        // ponytail: copies value bytes; switch to freeze()+slice zero-copy when buffer pooling lands
+        let data = Bytes::copy_from_slice(&self.buf[*pos..*pos + len]);
+        *pos += len;
+        if self.buf[*pos] != b'\r' || self.buf[*pos + 1] != b'\n' {
+            return Err(ProtoError::Protocol("bad bulk terminator"));
+        }
+        *pos += 2;
+        Ok(Some(Frame::Bulk(data)))
+    }
+
+    fn parse_array(&self, pos: &mut usize) -> ProtoResult<Option<Frame>> {
+        let Some(line) = self.parse_line(pos)? else {
+            return Ok(None);
+        };
+        let count: i64 = line
+            .parse()
+            .map_err(|_| ProtoError::Protocol("bad array length"))?;
+        if count < 0 {
+            return Ok(Some(Frame::NullArray));
+        }
+        let mut items = Vec::with_capacity(count.min(1024) as usize);
+        for _ in 0..count {
+            match self.parse(pos)? {
+                Some(f) => items.push(f),
+                None => return Ok(None), // incomplete; no partial alloc wasted beyond cap
+            }
+        }
+        Ok(Some(Frame::Array(items)))
+    }
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+/// Encode a frame into an output buffer (vectored-friendly: append only).
+pub fn encode(frame: &Frame, out: &mut BytesMut) {
+    match frame {
+        Frame::Simple(s) => {
+            out.extend_from_slice(b"+");
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        Frame::Error(s) => {
+            out.extend_from_slice(b"-");
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        Frame::Integer(n) => {
+            out.extend_from_slice(format!(":{n}\r\n").as_bytes());
+        }
+        Frame::Bulk(b) => {
+            out.extend_from_slice(format!("${}\r\n", b.len()).as_bytes());
+            out.extend_from_slice(b);
+            out.extend_from_slice(b"\r\n");
+        }
+        Frame::Null => out.extend_from_slice(b"$-1\r\n"),
+        Frame::Array(items) => {
+            out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+            for f in items {
+                encode(f, out);
+            }
+        }
+        Frame::NullArray => out.extend_from_slice(b"*-1\r\n"),
+    }
+}
+
+/// Encode a simple static error like `WRONGTYPE ...`.
+pub fn encode_error(err: &str, out: &mut BytesMut) {
+    encode(&Frame::Error(err.to_string()), out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_all(input: &[u8]) -> Vec<Frame> {
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(input);
+        let mut out = Vec::new();
+        while let Ok(Some(f)) = p.next_frame() {
+            out.push(f);
+        }
+        out
+    }
+
+    #[test]
+    fn simple_and_error() {
+        assert_eq!(
+            parse_all(b"+OK\r\n-ERR bad\r\n"),
+            vec![Frame::Simple("OK".into()), Frame::Error("ERR bad".into())]
+        );
+    }
+
+    #[test]
+    fn bulk_and_integer() {
+        assert_eq!(
+            parse_all(b"$3\r\nfoo\r\n:42\r\n$-1\r\n"),
+            vec![Frame::Bulk("foo".into()), Frame::Integer(42), Frame::Null]
+        );
+    }
+
+    #[test]
+    fn array() {
+        let f = &parse_all(b"*2\r\n$3\r\nSET\r\n$1\r\na\r\n")[0];
+        assert_eq!(
+            f,
+            &Frame::Array(vec![Frame::Bulk("SET".into()), Frame::Bulk("a".into())])
+        );
+    }
+
+    #[test]
+    fn streaming_partial() {
+        // Feed in two chunks; frame only completes after the second.
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(b"$5\r\nhel");
+        assert!(p.next_frame().unwrap().is_none());
+        p.buffer_mut().extend_from_slice(b"lo\r\n");
+        assert_eq!(p.next_frame().unwrap(), Some(Frame::Bulk("hello".into())));
+    }
+
+    #[test]
+    fn pipeline_many_frames_in_one_read() {
+        let data = b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n*2\r\n$3\r\nGET\r\n$1\r\nb\r\n";
+        assert_eq!(parse_all(data).len(), 2);
+    }
+
+    #[test]
+    fn encode_roundtrip() {
+        let f = Frame::Array(vec![
+            Frame::Bulk("SET".into()),
+            Frame::Bulk("k".into()),
+            Frame::Bulk("v".into()),
+        ]);
+        let mut out = bytes::BytesMut::new();
+        encode(&f, &mut out);
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(&out);
+        assert_eq!(p.next_frame().unwrap(), Some(f));
+    }
+}

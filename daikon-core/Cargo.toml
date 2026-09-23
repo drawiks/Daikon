@@ -1,0 +1,13 @@
+[package]
+name = "daikon-core"
+description = "Sharded in-memory storage engine for Daikon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+ahash.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
