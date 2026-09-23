@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Stored value. String types are inline; containers grow in Phase 2 steps.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Str(Bytes),
     Int(i64),
@@ -23,7 +23,7 @@ pub enum Value {
 /// Sorted set: member -> score for O(1) score lookup plus an ordered index
 /// for range/rank operations. NaN scores are rejected at the command layer
 /// (Redis errors on NaN), so OrderedFloat is total here.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ZSet {
     pub scores: HashMap<Bytes, f64>,
     pub order: BTreeMap<(OrderedFloat<f64>, Bytes), ()>,
@@ -62,7 +62,7 @@ pub type StreamEntry = (StreamId, StreamFields);
 
 /// Stream: entry-id -> field list. Minimal Phase 2g surface;
 /// consumer groups arrive in Phase 4.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stream {
     pub entries: BTreeMap<StreamId, StreamFields>,
     pub last_id: StreamId,
@@ -255,7 +255,8 @@ pub enum StreamTrim {
     MinId(u64, u64),
 }
 
-fn now_ms() -> u64 {
+/// Wall-clock milliseconds since Unix epoch (persistence, PEXPIREAT, stream IDs).
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -2011,6 +2012,43 @@ impl Db {
         self.expiries.lock().unwrap().clear();
     }
 
+    /// Point-in-time-ish snapshot for persistence: (key, value, TTL remaining in ms).
+    /// Already-expired entries are skipped. Concurrent writes may interleave
+    /// (fuzzy snapshot — documented limitation, same trade-off as forkless RDB).
+    pub fn snapshot(&self) -> Vec<SnapshotEntry> {
+        let now = Self::now();
+        self.map
+            .iter()
+            .filter_map(|r| {
+                let e: &Entry = r.value();
+                if e.is_expired(now) {
+                    return None;
+                }
+                let ttl_ms = e
+                    .expires_at
+                    .map(|t| t.saturating_duration_since(now).as_millis() as u64);
+                Some(SnapshotEntry {
+                    key: r.key().clone(),
+                    value: e.value.clone(),
+                    ttl_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Restore one snapshot entry (RDB load). Zero TTL means already expired: skipped.
+    pub fn load_entry(&self, key: Bytes, value: Value, ttl_ms: Option<u64>) {
+        let expires_at = match ttl_ms {
+            None => None,
+            Some(0) => return,
+            Some(ms) => Some(Self::now() + Duration::from_millis(ms)),
+        };
+        if let Some(at) = expires_at {
+            self.push_expiry(&key, at);
+        }
+        self.map.insert(key, Entry { value, expires_at });
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -2018,6 +2056,15 @@ impl Db {
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
+}
+
+/// One persistable key-value record. TTL is remaining milliseconds so that
+/// restart time doesn't stretch expirations (unlike monotonic Instant).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotEntry {
+    pub key: Bytes,
+    pub value: Value,
+    pub ttl_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -3012,5 +3059,74 @@ mod tests {
             db.xrange(b"s", (0, 0), (u64::MAX, u64::MAX), false, None),
             Err(DbError::WrongType)
         ));
+    }
+
+    #[test]
+    fn snapshot_exports_ttl() {
+        let db = db();
+        db.set(b("plain"), Value::Str(b("v")), SetOpts::default());
+        db.set(
+            b("ttl"),
+            Value::Int(1),
+            SetOpts {
+                ttl_ms: Some(60_000),
+                ..Default::default()
+            },
+        );
+        let snap = db.snapshot();
+        assert_eq!(snap.len(), 2);
+        let plain = snap.iter().find(|e| e.key == b("plain")).unwrap();
+        assert_eq!(plain.ttl_ms, None);
+        let ttl = snap.iter().find(|e| e.key == b("ttl")).unwrap();
+        let remaining = ttl.ttl_ms.unwrap();
+        assert!(remaining > 50_000 && remaining <= 60_000, "{remaining}");
+    }
+
+    #[test]
+    fn snapshot_skips_expired() {
+        let db = db();
+        db.set(
+            b("gone"),
+            Value::Int(1),
+            SetOpts {
+                ttl_ms: Some(1),
+                ..Default::default()
+            },
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(db.snapshot().iter().all(|e| e.key != b("gone")));
+    }
+
+    #[test]
+    fn load_entry_roundtrip() {
+        let src = db();
+        src.set(
+            b("k"),
+            Value::Str(b("v")),
+            SetOpts {
+                ttl_ms: Some(60_000),
+                ..Default::default()
+            },
+        );
+        src.push_list(Bytes::from_static(b"l"), vec![b("x")], true)
+            .unwrap();
+        let snap = src.snapshot();
+
+        let dst = db();
+        for e in snap {
+            dst.load_entry(e.key, e.value, e.ttl_ms);
+        }
+        assert_eq!(dst.get(b"k"), Some(Value::Str(Bytes::from_static(b"v"))));
+        assert!(dst.pttl(b"k") > 0);
+        assert_eq!(dst.llen(b"l"), Ok(1));
+
+        // zero TTL = already expired at save time: skipped
+        dst.load_entry(Bytes::from_static(b"z"), Value::Int(1), Some(0));
+        assert_eq!(dst.exists(&[Bytes::from_static(b"z")]), 0);
+
+        // loaded TTLs expire (and are registered for active expiration)
+        dst.load_entry(Bytes::from_static(b"t"), Value::Int(1), Some(10));
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(dst.get(b"t"), None);
     }
 }

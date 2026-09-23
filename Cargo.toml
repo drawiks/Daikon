@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["daikon-protocol", "daikon-core", "daikon-server"]
+members = ["daikon-protocol", "daikon-core", "daikon-persistence", "daikon-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,7 @@ license = "MIT"
 rust-version = "1.80"
 
 [workspace.dependencies]
-bytes = "1"
+bytes = { version = "1", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
 dashmap = "6"
 ahash = "0.8"
@@ -18,7 +18,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 tikv-jemallocator = "0.6"
-ordered-float = "4"
+ordered-float = { version = "4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+crc32fast = "1"
 
 [profile.release]
 lto = "thin"

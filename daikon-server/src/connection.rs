@@ -18,7 +18,12 @@ pub async fn run(mut socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::R
         loop {
             match parser.next_frame() {
                 Ok(Some(frame)) => {
-                    let reply = crate::dispatch::execute(&app, frame);
+                    let (reply, is_write) = crate::dispatch::execute(&app, frame);
+                    // Successful mutations bump the dirty counter (RDB save
+                    // points; AOF append hooks in here in 3c).
+                    if is_write && !matches!(reply, Frame::Error(_)) {
+                        app.dirty.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     encode(&reply, &mut out);
                 }
                 Ok(None) => break,

@@ -1,0 +1,17 @@
+[package]
+name = "daikon-persistence"
+description = "RDB snapshots and AOF journal for Daikon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+daikon-core = { path = "../daikon-core" }
+bytes.workspace = true
+bincode.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

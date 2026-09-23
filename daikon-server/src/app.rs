@@ -2,23 +2,98 @@
 //! # ponytail: tokio per-connection tasks over one shared Db; thread-per-core pinned shards in Phase 2
 
 use crate::config::Config;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 pub struct App {
     pub db: daikon_core::Db,
     pub cfg: Config,
+    /// Mutating commands since last successful save (save-points + INFO).
+    pub dirty: AtomicU64,
+    /// Unix seconds of last successful save (LASTSAVE).
+    pub last_save: AtomicU64,
+    pub bgsave_running: AtomicBool,
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn build_app(cfg: Config) -> Arc<App> {
     Arc::new(App {
         db: daikon_core::Db::new(),
         cfg,
+        dirty: AtomicU64::new(0),
+        last_save: AtomicU64::new(now_unix()),
+        bgsave_running: AtomicBool::new(false),
     })
+}
+
+impl App {
+    pub fn rdb_path(&self) -> std::path::PathBuf {
+        self.cfg.rdb_path()
+    }
+
+    /// Trigger a background save. Returns false if one is already running.
+    /// Only dirt accrued before the snapshot started is cleared on completion.
+    pub fn start_bgsave(self: &Arc<Self>) -> bool {
+        if self.bgsave_running.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let app = self.clone();
+        tokio::spawn(async move {
+            let dirty_at_start = app.dirty.load(Ordering::Relaxed);
+            let path = app.rdb_path();
+            let worker = app.clone();
+            let res =
+                tokio::task::spawn_blocking(move || daikon_persistence::save(&worker.db, &path))
+                    .await;
+            match res {
+                Ok(Ok(stats)) => {
+                    app.last_save.store(now_unix(), Ordering::Relaxed);
+                    app.dirty
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
+                            Some(d.saturating_sub(dirty_at_start))
+                        })
+                        .ok();
+                    tracing::info!(keys = stats.keys, bytes = stats.bytes, "BGSAVE complete");
+                }
+                Ok(Err(e)) => tracing::error!(%e, "BGSAVE failed"),
+                Err(e) => tracing::error!(%e, "BGSAVE task failed"),
+            }
+            app.bgsave_running.store(false, Ordering::SeqCst);
+        });
+        true
+    }
 }
 
 /// Accept loop on a pre-bound listener (tests bind port 0 to avoid races).
 pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<()> {
+    // Load RDB snapshot before accepting clients. A corrupt snapshot refuses
+    // startup (same discipline as Redis) — silent data loss is worse.
+    match daikon_persistence::load(&app.db, &app.rdb_path()) {
+        Ok(stats) if stats.keys > 0 => {
+            app.last_save.store(now_unix(), Ordering::Relaxed);
+            tracing::info!(keys = stats.keys, "loaded RDB snapshot");
+        }
+        Ok(_) => tracing::debug!("no snapshot to load, starting empty"),
+        Err(daikon_persistence::RdbError::Missing) => {
+            tracing::debug!("no snapshot file, starting empty")
+        }
+        Err(e) => {
+            tracing::error!(%e, "fatal: corrupt RDB snapshot, refusing to start");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ));
+        }
+    }
+
     tracing::info!("daikon ready, listening on {}", listener.local_addr()?);
 
     // Expiry janitor: active expiration every 100ms (Redis cadence).
@@ -34,6 +109,30 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
                 }
             }
         });
+    }
+
+    // RDB save-points checker (Redis cron equivalent, 1s cadence).
+    {
+        let app = app.clone();
+        let points = app.cfg.save_points();
+        if !points.is_empty() {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    let now = now_unix();
+                    let last = app.last_save.load(Ordering::Relaxed);
+                    let dirty = app.dirty.load(Ordering::Relaxed);
+                    if points
+                        .iter()
+                        .any(|(secs, changes)| now - last >= *secs && dirty >= *changes)
+                        && app.start_bgsave()
+                    {
+                        tracing::info!("auto BGSAVE triggered by save points");
+                    }
+                }
+            });
+        }
     }
 
     loop {

@@ -4,25 +4,27 @@ use daikon_core::{DbError, SetOpts, Value};
 use daikon_protocol::Frame;
 use std::sync::Arc;
 
-/// Execute one command frame, returning the RESP reply.
-pub fn execute(app: &Arc<App>, frame: Frame) -> Frame {
+/// Execute one command frame, returning the RESP reply plus whether the
+/// command is mutating (drives dirty-counter and AOF when successful).
+pub fn execute(app: &Arc<App>, frame: Frame) -> (Frame, bool) {
     let args = match frame {
         Frame::Array(items) => items,
         Frame::Bulk(b) => vec![Frame::Bulk(b)],
-        other => return other, // inline commands (PING as simple string etc.)
+        other => return (other, false), // inline commands (PING as simple string etc.)
     };
     if args.is_empty() {
-        return Frame::Error("ERR empty command".into());
+        return (Frame::Error("ERR empty command".into()), false);
     }
     let mut it = args.into_iter();
     let cmd = match it.next() {
         Some(Frame::Bulk(b)) => b,
-        _ => return Frame::Error("ERR bad command format".into()),
+        _ => return (Frame::Error("ERR bad command format".into()), false),
     };
     let rest: Vec<Frame> = it.collect();
     let name = cmd.to_ascii_uppercase();
+    let write = is_write_command(&name);
 
-    match name.as_slice() {
+    let reply = match name.as_slice() {
         b"PING" => ping(&rest),
         b"ECHO" => echo(&rest),
         b"SET" => set(app, &rest),
@@ -102,6 +104,9 @@ pub fn execute(app: &Arc<App>, frame: Frame) -> Frame {
         b"XREAD" => xread(app, &rest),
         b"XDEL" => xdel(app, &rest),
         b"XTRIM" => xtrim(app, &rest),
+        b"SAVE" => save(app, &rest),
+        b"BGSAVE" => bgsave(app, &rest),
+        b"LASTSAVE" => lastsave(app, &rest),
         b"DBSIZE" => Frame::Integer(app.db.dbsize() as i64),
         b"FLUSHDB" | b"FLUSHALL" => {
             app.db.flush();
@@ -112,7 +117,58 @@ pub fn execute(app: &Arc<App>, frame: Frame) -> Frame {
             "ERR unknown command '{}'",
             String::from_utf8_lossy(&name)
         )),
-    }
+    };
+    (reply, write)
+}
+
+/// Mutating commands: bump the dirty counter (and feed AOF) on success.
+pub fn is_write_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"SET"
+            | b"DEL"
+            | b"EXPIRE"
+            | b"PEXPIRE"
+            | b"PERSIST"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"LPUSH"
+            | b"RPUSH"
+            | b"LPOP"
+            | b"RPOP"
+            | b"LSET"
+            | b"LTRIM"
+            | b"LMOVE"
+            | b"RPOPLPUSH"
+            | b"HSET"
+            | b"HSETNX"
+            | b"HDEL"
+            | b"HINCRBY"
+            | b"HINCRBYFLOAT"
+            | b"SADD"
+            | b"SREM"
+            | b"SPOP"
+            | b"SUNIONSTORE"
+            | b"SINTERSTORE"
+            | b"SDIFFSTORE"
+            | b"ZADD"
+            | b"ZREM"
+            | b"ZINCRBY"
+            | b"ZPOPMIN"
+            | b"ZPOPMAX"
+            | b"SETBIT"
+            | b"BITOP"
+            | b"XADD"
+            | b"XDEL"
+            | b"XTRIM"
+            | b"FLUSHDB"
+            | b"FLUSHALL"
+            | b"SAVE"
+            | b"BGSAVE"
+            | b"BGREWRITEAOF"
+    )
 }
 
 fn arg_bulk(f: &Frame) -> Option<Bytes> {
@@ -270,6 +326,39 @@ fn persist(app: &Arc<App>, args: &[Frame]) -> Frame {
         return Frame::Error("ERR wrong number of arguments for 'persist' command".into());
     };
     Frame::Integer(app.db.persist(&key))
+}
+
+fn save(app: &Arc<App>, args: &[Frame]) -> Frame {
+    if !args.is_empty() {
+        return Frame::Error("ERR wrong number of arguments for 'save' command".into());
+    }
+    match daikon_persistence::save(&app.db, &app.cfg.rdb_path()) {
+        Ok(_) => {
+            app.last_save
+                .store(crate::app::now_unix(), std::sync::atomic::Ordering::Relaxed);
+            app.dirty.store(0, std::sync::atomic::Ordering::Relaxed);
+            Frame::Simple("OK".into())
+        }
+        Err(e) => Frame::Error(format!("ERR failed to save: {e}")),
+    }
+}
+
+fn bgsave(app: &Arc<App>, args: &[Frame]) -> Frame {
+    if !args.is_empty() {
+        return Frame::Error("ERR wrong number of arguments for 'bgsave' command".into());
+    }
+    if app.start_bgsave() {
+        Frame::Simple("Background saving started".into())
+    } else {
+        Frame::Error("Background saving already in progress".into())
+    }
+}
+
+fn lastsave(app: &Arc<App>, args: &[Frame]) -> Frame {
+    if !args.is_empty() {
+        return Frame::Error("ERR wrong number of arguments for 'lastsave' command".into());
+    };
+    Frame::Integer(app.last_save.load(std::sync::atomic::Ordering::Relaxed) as i64)
 }
 
 fn type_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {

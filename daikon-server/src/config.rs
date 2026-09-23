@@ -18,4 +18,51 @@ pub struct Config {
     /// Log level (trace/debug/info/warn/error)
     #[arg(long, default_value = "info", env = "DAIKON_LOG_LEVEL")]
     pub log_level: String,
+
+    /// Working directory for RDB/AOF files
+    #[arg(long, default_value = "./", env = "DAIKON_DIR")]
+    pub dir: String,
+
+    /// RDB snapshot filename
+    #[arg(long, default_value = "dump.rdb", env = "DAIKON_DBFILENAME")]
+    pub dbfilename: String,
+
+    /// RDB save points, e.g. "3600:1,300:100,60:10000" (empty = disabled)
+    #[arg(long, default_value = "3600:1,300:100,60:10000", env = "DAIKON_SAVE")]
+    pub save: String,
+
+    /// Enable append-only file
+    #[arg(long, default_value_t = false, env = "DAIKON_APPENDONLY")]
+    pub appendonly: bool,
+
+    /// AOF filename
+    #[arg(long, default_value = "appendonly.aof", env = "DAIKON_APPENDFILENAME")]
+    pub appendfilename: String,
+
+    /// AOF fsync policy: always, everysec, no
+    #[arg(long, default_value = "everysec", env = "DAIKON_APPENDFSYNC")]
+    pub appendfsync: String,
+}
+
+impl Config {
+    /// RDB snapshot path (dir + dbfilename).
+    pub fn rdb_path(&self) -> std::path::PathBuf {
+        std::path::Path::new(&self.dir).join(&self.dbfilename)
+    }
+
+    /// AOF journal path (dir + appendfilename).
+    pub fn aof_path(&self) -> std::path::PathBuf {
+        std::path::Path::new(&self.dir).join(&self.appendfilename)
+    }
+
+    /// Parse save points "secs:changes,..." (empty = disabled).
+    pub fn save_points(&self) -> Vec<(u64, u64)> {
+        self.save
+            .split(',')
+            .filter_map(|p| {
+                let (s, c) = p.split_once(':')?;
+                Some((s.trim().parse().ok()?, c.trim().parse().ok()?))
+            })
+            .collect()
+    }
 }

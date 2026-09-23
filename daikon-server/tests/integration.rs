@@ -5,19 +5,34 @@ use daikon_protocol::{encode, Frame, Parser};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-async fn spawn_server() -> u16 {
+/// Spawn a server with an isolated data dir (auto-removed). Save points off
+/// so tests never trigger background saves unexpectedly.
+async fn spawn_server() -> (u16, tempfile::TempDir) {
+    spawn_server_with_cfg(|cfg| cfg).await
+}
+
+async fn spawn_server_with_cfg(
+    tweak: impl FnOnce(daikon_server::config::Config) -> daikon_server::config::Config,
+) -> (u16, tempfile::TempDir) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let cfg = daikon_server::config::Config {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tweak(daikon_server::config::Config {
         bind: "127.0.0.1".into(),
         port: 0,
         log_level: "error".into(),
-    };
+        dir: dir.path().to_string_lossy().into_owned(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+    });
     tokio::spawn(daikon_server::app::serve_on(
         listener,
         daikon_server::app::build_app(cfg),
     ));
-    port
+    (port, dir)
 }
 
 async fn exec(
@@ -70,7 +85,7 @@ fn int(f: &Frame) -> i64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_command_roundtrip() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -168,7 +183,7 @@ fn arr_int(f: &Frame) -> Vec<i64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_commands_roundtrip() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -283,7 +298,7 @@ async fn list_commands_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hash_commands_roundtrip() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -359,7 +374,7 @@ async fn hash_commands_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_commands_roundtrip() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -466,7 +481,7 @@ async fn set_commands_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zset_commands_roundtrip() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -603,7 +618,7 @@ async fn zset_commands_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bitmap_commands_roundtrip() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -651,7 +666,7 @@ async fn bitmap_commands_roundtrip() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_commands_roundtrip() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -775,4 +790,85 @@ async fn stream_commands_roundtrip() {
     assert_eq!(s(&exec(&mut conn, &["SET", "str", "v"]).await), "OK");
     assert!(s(&exec(&mut conn, &["XADD", "str", "*", "f", "v"]).await).contains("WRONGTYPE"));
     assert!(s(&exec(&mut conn, &["XLEN", "str"]).await).contains("WRONGTYPE"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistence_save_restart() {
+    use tokio::net::TcpListener;
+
+    // Server 1: write mixed data + TTL, SAVE, verify LASTSAVE moves.
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+    };
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (r, w) = stream.into_split();
+    let mut conn = (r, w);
+
+    let before = int(&exec(&mut conn, &["LASTSAVE"]).await);
+    assert_eq!(s(&exec(&mut conn, &["SET", "k", "v"]).await), "OK");
+    assert_eq!(int(&exec(&mut conn, &["RPUSH", "l", "a", "b"]).await), 2);
+    assert_eq!(int(&exec(&mut conn, &["SADD", "s", "x"]).await), 1);
+    assert_eq!(int(&exec(&mut conn, &["HSET", "h", "f", "v"]).await), 1);
+    assert_eq!(int(&exec(&mut conn, &["ZADD", "z", "1", "m"]).await), 1);
+    assert_eq!(
+        s(&exec(&mut conn, &["SET", "t", "1", "EX", "100"]).await),
+        "OK"
+    );
+    // BGSAVE (async) then SAVE (sync) — SAVE guarantees durability point.
+    assert_eq!(
+        s(&exec(&mut conn, &["BGSAVE"]).await),
+        "Background saving started"
+    );
+    assert_eq!(s(&exec(&mut conn, &["SAVE"]).await), "OK");
+    let after = int(&exec(&mut conn, &["LASTSAVE"]).await);
+    assert!(after >= before);
+    drop(conn);
+
+    // Server 2 on the same dir: data + TTL survive the restart.
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let stream2 = tokio::net::TcpStream::connect(("127.0.0.1", port2))
+        .await
+        .unwrap();
+    let (r2, w2) = stream2.into_split();
+    let mut conn2 = (r2, w2);
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["GET", "k"]).await),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(int(&exec(&mut conn2, &["LLEN", "l"]).await), 2);
+    assert_eq!(int(&exec(&mut conn2, &["SCARD", "s"]).await), 1);
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["HGET", "h", "f"]).await),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["ZSCORE", "z", "m"]).await),
+        Some(b"1".to_vec())
+    );
+    assert!(int(&exec(&mut conn2, &["TTL", "t"]).await) > 0);
+    // RDB file actually exists in the data dir.
+    assert!(dir.path().join("dump.rdb").exists());
 }
