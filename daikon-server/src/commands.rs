@@ -469,6 +469,8 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("TS.RANGE", 3, Some(6), h!(ts_range));
         def("TS.MRANGE", 2, None, h!(ts_mrange));
         def("INDEX", 1, None, h!(index_cmd));
+        def("BACKUP", 0, Some(1), h!(backup));
+        def("RESTORE", 1, Some(1), h!(restore));
         def("SAVE", 0, Some(0), h!(save));
         def("BGSAVE", 0, Some(0), h!(bgsave));
         def("BGREWRITEAOF", 0, Some(0), h!(bgrewriteaof));
@@ -4134,4 +4136,109 @@ fn index_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
         }
         _ => Frame::Error("ERR unknown subcommand. Try INDEX HELP.".into()),
     }
+}
+
+// ---------- PITR (6e): BACKUP / RESTORE ----------
+
+/// Backup names double as timestamps (default: unix seconds). Strict
+/// charset: the name becomes a filename, traversal is not negotiable.
+fn backup_name(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    if !raw
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_' || *c == b'.')
+    {
+        return None;
+    }
+    String::from_utf8(raw.to_vec()).ok()
+}
+
+fn backup_path(dir: &str, name: &str) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("backup-{name}.rdb"))
+}
+
+fn backup(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let name = match args.first().and_then(arg_bulk) {
+        Some(raw) => match backup_name(&raw) {
+            Some(n) => n,
+            None => return Frame::Error("ERR invalid backup name".into()),
+        },
+        None => crate::app::now_unix().to_string(),
+    };
+    let path = backup_path(&app.cfg.dir, &name);
+    match daikon_persistence::save(&app.db, &path) {
+        Ok(_) => Frame::Bulk(Bytes::from(name.into_bytes())),
+        Err(e) => Frame::Error(format!("ERR backup failed: {e}")),
+    }
+}
+
+fn restore(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(spec) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'restore' command".into());
+    };
+    if app.cfg.appendonly {
+        // The AOF journal would replay newer writes on top of the restore.
+        return Frame::Error("ERR RESTORE requires appendonly no".into());
+    }
+    let spec = String::from_utf8_lossy(&spec).into_owned();
+    let path = match backup_name(spec.as_bytes()).map(|n| backup_path(&app.cfg.dir, &n)) {
+        Some(p) if p.exists() => p,
+        _ => match spec.trim().parse::<u64>() {
+            Ok(ts) => match newest_backup_at_or_before(&app.cfg.dir, ts) {
+                Some(p) => p,
+                None => return Frame::Error("ERR no backup at or before timestamp".into()),
+            },
+            Err(_) => return Frame::Error("ERR no such backup".into()),
+        },
+    };
+    // Full switch: definitions from the file win (stale ones dropped).
+    // Snapshot first: a corrupt backup must not vaporize live data.
+    let snap = app.db.snapshot();
+    let defs: Vec<(String, Bytes)> = app
+        .db
+        .indexes
+        .iter()
+        .map(|e| (e.key().clone(), e.value().field.clone()))
+        .collect();
+    app.db.indexes.clear();
+    app.db.flush();
+    match daikon_persistence::load(&app.db, &path) {
+        Ok(_) => {
+            use std::sync::atomic::Ordering::Relaxed;
+            app.dirty.store(0, Relaxed);
+            app.last_save.store(crate::app::now_unix(), Relaxed);
+            Frame::Simple("OK".into())
+        }
+        Err(e) => {
+            for s in snap {
+                app.db.load_entry(s.key, s.value, s.ttl_ms);
+            }
+            for (n, f) in defs {
+                app.db.index_create(n, f);
+            }
+            Frame::Error(format!("ERR restore failed: {e}"))
+        }
+    }
+}
+
+/// Newest backup-<ts>.rdb with numeric ts <= `ts`.
+fn newest_backup_at_or_before(dir: &str, ts: u64) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name
+            .strip_prefix("backup-")
+            .and_then(|s| s.strip_suffix(".rdb"))
+        else {
+            continue;
+        };
+        let Ok(n) = stem.parse::<u64>() else { continue };
+        if n <= ts && best.as_ref().is_none_or(|(b, _)| n > *b) {
+            best = Some((n, e.path()));
+        }
+    }
+    best.map(|(_, p)| p)
 }

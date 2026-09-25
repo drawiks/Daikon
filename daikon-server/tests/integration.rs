@@ -3183,3 +3183,77 @@ async fn index_aof_restart() {
         other => panic!("unexpected SEARCH reply {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_restore_roundtrip() {
+    let (port, dir) = spawn_server().await;
+    let mut conn = connect_to(port).await;
+
+    assert_eq!(s(&exec(&mut conn, &["SET", "a", "1"]).await), "OK");
+    let name = match exec(&mut conn, &["BACKUP", "n1"]).await {
+        Frame::Bulk(b) => String::from_utf8(b.to_vec()).unwrap(),
+        other => panic!("unexpected BACKUP reply {other:?}"),
+    };
+    assert_eq!(name, "n1");
+    assert!(dir.path().join("backup-n1.rdb").exists());
+    assert_eq!(s(&exec(&mut conn, &["SET", "a", "2"]).await), "OK");
+    assert_eq!(s(&exec(&mut conn, &["SET", "b", "3"]).await), "OK");
+
+    // Restore by name: old value back, newer key gone.
+    assert_eq!(s(&exec(&mut conn, &["RESTORE", "n1"]).await), "OK");
+    assert_eq!(
+        bulk(&exec(&mut conn, &["GET", "a"]).await),
+        Some(b"1".to_vec())
+    );
+    assert_eq!(int(&exec(&mut conn, &["EXISTS", "b"]).await), 0);
+
+    // Timestamped backup restores by timestamp; bad inputs fail clean.
+    let ts_name = match exec(&mut conn, &["BACKUP"]).await {
+        Frame::Bulk(b) => String::from_utf8(b.to_vec()).unwrap(),
+        other => panic!("unexpected BACKUP reply {other:?}"),
+    };
+    let ts: u64 = ts_name.parse().unwrap();
+    assert!(ts > 0);
+    assert_eq!(
+        s(&exec(&mut conn, &["RESTORE", &ts.to_string()]).await),
+        "OK"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["RESTORE", "1"]).await),
+        "ERR: ERR no backup at or before timestamp"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["RESTORE", "nope"]).await),
+        "ERR: ERR no such backup"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["BACKUP", "../evil"]).await),
+        "ERR: ERR invalid backup name"
+    );
+
+    // Corrupt backup: error, live data intact.
+    std::fs::write(dir.path().join("backup-bad.rdb"), b"garbage").unwrap();
+    assert_eq!(s(&exec(&mut conn, &["SET", "live", "1"]).await), "OK");
+    match exec(&mut conn, &["RESTORE", "bad"]).await {
+        Frame::Error(e) => assert!(e.starts_with("ERR restore failed"), "{e}"),
+        other => panic!("unexpected reply {other:?}"),
+    }
+    assert_eq!(
+        bulk(&exec(&mut conn, &["GET", "live"]).await),
+        Some(b"1".to_vec())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_refuses_with_aof() {
+    let (port, _dir) = spawn_server_with_cfg(|mut cfg| {
+        cfg.appendonly = true;
+        cfg
+    })
+    .await;
+    let mut conn = connect_to(port).await;
+    assert_eq!(
+        s(&exec(&mut conn, &["RESTORE", "n1"]).await),
+        "ERR: ERR RESTORE requires appendonly no"
+    );
+}
