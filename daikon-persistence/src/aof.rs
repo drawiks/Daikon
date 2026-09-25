@@ -31,6 +31,22 @@ impl FsyncPolicy {
             _ => None,
         }
     }
+
+    pub fn discriminant(&self) -> u8 {
+        match self {
+            FsyncPolicy::Always => 0,
+            FsyncPolicy::EverySec => 1,
+            FsyncPolicy::No => 2,
+        }
+    }
+
+    pub fn from_discriminant(d: u8) -> Self {
+        match d {
+            0 => FsyncPolicy::Always,
+            2 => FsyncPolicy::No,
+            _ => FsyncPolicy::EverySec,
+        }
+    }
 }
 
 enum WriterMsg {
@@ -52,7 +68,7 @@ enum WriterMsg {
 #[derive(Debug, Clone)]
 pub struct AofHandle {
     tx: mpsc::UnboundedSender<WriterMsg>,
-    policy: FsyncPolicy,
+    policy: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl AofHandle {
@@ -63,8 +79,9 @@ impl AofHandle {
             .append(true)
             .open(path)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(writer_task(file, rx, policy, path.to_path_buf()));
-        Ok(Self { tx, policy })
+        let shared = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(policy.discriminant()));
+        tokio::spawn(writer_task(file, rx, shared.clone(), path.to_path_buf()));
+        Ok(Self { tx, policy: shared })
     }
 
     /// Queue bytes for writing. For `Always`, use [`append_sync`] instead.
@@ -86,7 +103,13 @@ impl AofHandle {
     }
 
     pub fn policy(&self) -> FsyncPolicy {
+        FsyncPolicy::from_discriminant(self.policy.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Live-switch the fsync policy (CONFIG SET appendfsync).
+    pub fn set_policy(&self, policy: FsyncPolicy) {
         self.policy
+            .store(policy.discriminant(), std::sync::atomic::Ordering::Relaxed);
     }
 
     async fn roundtrip(
@@ -115,9 +138,11 @@ impl AofHandle {
 async fn writer_task(
     file: std::fs::File,
     mut rx: mpsc::UnboundedReceiver<WriterMsg>,
-    policy: FsyncPolicy,
+    policy: std::sync::Arc<std::sync::atomic::AtomicU8>,
     path: PathBuf,
 ) {
+    let policy =
+        || FsyncPolicy::from_discriminant(policy.load(std::sync::atomic::Ordering::Relaxed));
     use std::io::Write;
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
     let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -136,7 +161,7 @@ async fn writer_task(
                 match msg {
                     WriterMsg::Append { data, ack } => {
                         let mut res: io::Result<()> = out.write_all(&data);
-                        if res.is_ok() && (policy == FsyncPolicy::Always || ack.is_some()) {
+                        if res.is_ok() && (policy() == FsyncPolicy::Always || ack.is_some()) {
                             res = out.flush().and_then(|_| out.get_ref().sync_all());
                         }
                         if let Some(ack) = ack {
@@ -169,7 +194,7 @@ async fn writer_task(
                     tracing::error!(path = %path.display(), "AOF flush failed");
                 }
             }
-            _ = fsync_tick.tick(), if policy == FsyncPolicy::EverySec => {
+            _ = fsync_tick.tick(), if policy() == FsyncPolicy::EverySec => {
                 if out.flush().and_then(|_| out.get_ref().sync_all()).is_err() {
                     tracing::error!(path = %path.display(), "AOF everysec fsync failed");
                 }
@@ -287,6 +312,18 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
             }
             Some(out.freeze())
         }
+        // ACL user changes are journaled canonically so AOF replay restores
+        // them (Redis persists them via aclfile rewrite; same durability).
+        // Only SETUSER/DELUSER mutate; every other subcommand journals nothing.
+        b"ACL" => match args.get(1).and_then(as_bulk) {
+            Some(sub)
+                if sub.eq_ignore_ascii_case(b"SETUSER") || sub.eq_ignore_ascii_case(b"DELUSER") =>
+            {
+                encode_array(args, &mut out);
+                Some(out.freeze())
+            }
+            _ => None,
+        },
         _ if is_mutating(&name) => {
             encode_array(args, &mut out);
             Some(out.freeze())

@@ -24,6 +24,8 @@ pub enum Frame {
     Null,
     Array(Vec<Frame>),
     NullArray,
+    /// RESP3 map (flat key/value pairs). Only produced/consumed for HELLO.
+    Map(Vec<(Frame, Frame)>),
 }
 
 /// Streaming RESP2 parser over a growable read buffer.
@@ -73,6 +75,11 @@ impl Parser {
             b'$' => self.parse_bulk(pos),
             b'*' => self.parse_array(pos),
             b'_' => Ok(Some(Frame::Null)), // RESP3 null (accept for compat)
+            b'%' => self.parse_map(pos),
+            // Other RESP3 sigils are rejected honestly (documented gap).
+            b'|' | b'>' | b',' | b'(' | b'=' | b'#' | b'!' => {
+                Err(ProtoError::Protocol("unsupported RESP3 type"))
+            }
             // RESP2 inline command: raw text line, split on whitespace (telnet compat)
             _ => self.parse_inline(pos),
         }
@@ -154,6 +161,26 @@ impl Parser {
         }
         Ok(Some(Frame::Array(items)))
     }
+
+    fn parse_map(&self, pos: &mut usize) -> ProtoResult<Option<Frame>> {
+        let Some(line) = self.parse_line(pos)? else {
+            return Ok(None);
+        };
+        let count: i64 = line
+            .parse()
+            .map_err(|_| ProtoError::Protocol("bad map length"))?;
+        if count < 0 {
+            return Ok(Some(Frame::Null));
+        }
+        let mut pairs = Vec::with_capacity((count * 2).min(2048) as usize);
+        for _ in 0..count {
+            let (Some(k), Some(v)) = (self.parse(pos)?, self.parse(pos)?) else {
+                return Ok(None);
+            };
+            pairs.push((k, v));
+        }
+        Ok(Some(Frame::Map(pairs)))
+    }
 }
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
@@ -189,6 +216,13 @@ pub fn encode(frame: &Frame, out: &mut BytesMut) {
             }
         }
         Frame::NullArray => out.extend_from_slice(b"*-1\r\n"),
+        Frame::Map(pairs) => {
+            encode_int(b'%', pairs.len() as i64, out);
+            for (k, v) in pairs {
+                encode(k, out);
+                encode(v, out);
+            }
+        }
     }
 }
 
@@ -309,5 +343,32 @@ mod tests {
             &out[..],
             b":0\r\n:-42\r\n:-9223372036854775808\r\n:9223372036854775807\r\n$0\r\n\r\n*0\r\n"
         );
+    }
+
+    #[test]
+    fn map_roundtrip() {
+        let f = Frame::Map(vec![
+            (Frame::Bulk("server".into()), Frame::Bulk("Daikon".into())),
+            (Frame::Bulk("proto".into()), Frame::Integer(2)),
+        ]);
+        let mut out = bytes::BytesMut::new();
+        encode(&f, &mut out);
+        assert_eq!(
+            &out[..],
+            b"%2\r\n$6\r\nserver\r\n$6\r\nDaikon\r\n$5\r\nproto\r\n:2\r\n"
+        );
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(&out);
+        assert_eq!(p.next_frame().unwrap(), Some(f));
+    }
+
+    #[test]
+    fn resp3_sigils_rejected() {
+        let sigils: &[&[u8]] = &[b"|1\r\n", b">1\r\n", b",1.5\r\n", b"(123\r\n"];
+        for sigil in sigils {
+            let mut p = Parser::new();
+            p.buffer_mut().extend_from_slice(sigil);
+            assert!(p.next_frame().is_err(), "{sigil:?}");
+        }
     }
 }

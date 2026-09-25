@@ -4,6 +4,7 @@ use crate::session::ConnState;
 use bytes::BytesMut;
 use daikon_protocol::{encode, Frame, Parser};
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite}; // trait scope for generic split/read_buf
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Is this frame a bare QUIT (handled at transport level: +OK then close)?
@@ -39,12 +40,36 @@ fn encode_push(msg: &PushMsg, out: &mut BytesMut) {
 /// Per-connection loop: read frames, execute, write responses, deliver pushes.
 /// Pipelining works naturally: multiple frames per read batch produce
 /// multiple responses written in one syscall.
-pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Result<()> {
-    socket.set_nodelay(true).ok();
+pub async fn run<S>(stream: S, peer: String, app: Arc<App>) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (rd, wr) = tokio::io::split(stream);
     let mut parser = Parser::new();
-    let (mut rd, mut wr) = socket.into_split();
     let mut out = BytesMut::with_capacity(16 * 1024);
     let mut state = ConnState::new(app.pubsub.next_conn_id());
+    state.peer = peer.clone();
+    let info = Arc::new(crate::app::ClientInfo::new(state.id, peer));
+    app.clients.insert(state.id, info.clone());
+    state.client = Some(info);
+    let res = run_loop(rd, wr, &mut parser, &mut out, &mut state, &app).await;
+    // Always unregister: subscriptions stop, CLIENT LIST entry removed.
+    app.pubsub.remove_conn(state.id, &state.subs, &state.psubs);
+    app.clients.remove(&state.id);
+    res
+}
+
+async fn run_loop<S>(
+    mut rd: tokio::io::ReadHalf<S>,
+    mut wr: tokio::io::WriteHalf<S>,
+    parser: &mut Parser,
+    out: &mut BytesMut,
+    state: &mut ConnState,
+    app: &Arc<App>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Set when QUIT or a protocol error asks to close after flushing.
     let mut close = false;
 
@@ -54,7 +79,7 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
             match parser.next_frame() {
                 Ok(Some(frame)) => {
                     if is_quit(&frame) {
-                        encode(&Frame::Simple("OK".into()), &mut out);
+                        encode(&Frame::Simple("OK".into()), out);
                         close = true;
                         break;
                     }
@@ -65,9 +90,7 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
                         && !state.subscribed()
                         && crate::blocking::is_blocking(&frame)
                     {
-                        match crate::blocking::run(&app, &mut state, &mut rd, &mut parser, &frame)
-                            .await?
-                        {
+                        match crate::blocking::run(app, state, &mut rd, parser, &frame).await? {
                             crate::blocking::BlockOut::Done(replies, logs) => {
                                 for log in logs {
                                     app.dirty.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -83,7 +106,7 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
                                     }
                                 }
                                 for reply in &replies {
-                                    encode(reply, &mut out);
+                                    encode(reply, out);
                                 }
                             }
                             crate::blocking::BlockOut::Closed => {
@@ -91,9 +114,10 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
                                 break;
                             }
                         }
+                        state.sync_client_info();
                         continue;
                     }
-                    let (replies, logs) = crate::dispatch::execute(&app, &mut state, frame);
+                    let (replies, logs) = crate::dispatch::execute(app, state, frame);
                     // Successful mutations bump dirty (save points) and feed
                     // the AOF journal when enabled.
                     for log in logs {
@@ -111,20 +135,21 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
                         }
                     }
                     for reply in &replies {
-                        encode(reply, &mut out);
+                        encode(reply, out);
                     }
+                    state.sync_client_info();
                 }
                 Ok(None) => break,
                 Err(_) => {
                     // Unrecoverable framing error: reply and close.
-                    encode(&Frame::Error("ERR protocol error".into()), &mut out);
+                    encode(&Frame::Error("ERR protocol error".into()), out);
                     close = true;
                     break;
                 }
             }
         }
         if !out.is_empty() {
-            wr.write_all(&out).await?;
+            wr.write_all(out).await?;
             out.clear();
         }
         if close {
@@ -133,11 +158,11 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
         // Deliver queued push messages without blocking.
         let mut pushed = false;
         while let Ok(msg) = state.rx.try_recv() {
-            encode_push(&msg, &mut out);
+            encode_push(&msg, out);
             pushed = true;
         }
         if pushed {
-            wr.write_all(&out).await?;
+            wr.write_all(out).await?;
             out.clear();
         }
         // Need more data. read_buf fills only existing spare capacity and
@@ -153,8 +178,8 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
             msg = state.rx.recv() => {
                 match msg {
                     Some(m) => {
-                        encode_push(&m, &mut out);
-                        wr.write_all(&out).await?;
+                        encode_push(&m, out);
+                        wr.write_all(out).await?;
                         out.clear();
                     }
                     None => break, // broker gone (never in practice)
@@ -163,7 +188,5 @@ pub async fn run(socket: tokio::net::TcpStream, app: Arc<App>) -> std::io::Resul
         }
     }
 
-    // Unregister subscriptions so PUBLISH stops fanning out here.
-    app.pubsub.remove_conn(state.id, &state.subs, &state.psubs);
     Ok(())
 }

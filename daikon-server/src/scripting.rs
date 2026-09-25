@@ -196,6 +196,18 @@ fn reply_to_lua(lua: &Lua, f: Frame) -> Result<LuaValue, mlua::Error> {
             }
             Ok(LuaValue::Table(t))
         }
+        Frame::Map(pairs) => {
+            // Flat sequence like Redis returns maps to Lua (RESP3 clients
+            // interpret even-length arrays as maps).
+            let t = lua.create_table()?;
+            let mut i = 1;
+            for (k, v) in pairs {
+                t.raw_set(i, reply_to_lua(lua, k)?)?;
+                t.raw_set(i + 1, reply_to_lua(lua, v)?)?;
+                i += 2;
+            }
+            Ok(LuaValue::Table(t))
+        }
         Frame::Error(e) => Err(mlua::Error::RuntimeError(e)),
     }
 }

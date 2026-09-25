@@ -19,6 +19,10 @@ parking_lot.workspace = true
 mlua.workspace = true
 sha1_smol.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+sha2.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -27,3 +31,4 @@ tikv-jemallocator.workspace = true
 [dev-dependencies]
 tempfile = "3"
 libc = "0.2"
+rcgen = "0.13"

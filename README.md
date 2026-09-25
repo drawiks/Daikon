@@ -96,5 +96,5 @@ printf 'SET key value\r\nGET key\r\n' | nc localhost 6379
 2. ~~Data types: lists, sets, hashes, sorted sets, streams~~ (done; deferred: consumer groups, ZUNIONSTORE/ZINTERSTORE, ZRANDMEMBER, geospatial, SCAN family)
 3. ~~Persistence: forkless RDB + AOF~~ (done; deferred: hybrid RDB+AOF manifest, point-in-time BGSAVE, zstd)
 4. ~~Pub/Sub, transactions (MULTI/EXEC), Lua, blocking ops~~ (done; deferred: keyspace notifications, `redis.error_reply`, `redis.replicate_commands`, stream consumer groups)
-5. TLS, ACL, eviction policies, cluster mode
+5. ~~TLS, ACL, eviction policies~~ (done; deferred: ACL key/channel patterns — users without key rules can access keys, `CONFIG GET requirepass` reports `<set>`), cluster mode (minimal: static sharding with `CLUSTER INFO/NODES/SLOTS/SHARDS` + `MOVED`/`CROSSSLOT`; no gossip/failover/migration, SCAN/KEYS/FLUSH stay node-local)
 6. Unique features: vector search, tiered storage, WASM scripting

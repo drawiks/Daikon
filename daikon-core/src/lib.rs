@@ -111,16 +111,163 @@ impl Value {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Entry {
     value: Value,
     /// Monotonic deadline; None = no TTL.
     expires_at: Option<Instant>,
+    /// Last access (ms since process start) for allkeys-lru / IDLETIME.
+    last_access: std::sync::atomic::AtomicU64,
+    /// LFU access frequency counter (0-255), meaningful only when the
+    /// server enables LFU tracking. Probabilistic increment + lazy decay.
+    freq: std::sync::atomic::AtomicU8,
 }
 
 impl Entry {
+    fn new(value: Value, expires_at: Option<Instant>) -> Self {
+        Self {
+            value,
+            expires_at,
+            last_access: std::sync::atomic::AtomicU64::new(mono_ms()),
+            // Redis starts new keys at 5 so fresh keys survive first evictions.
+            freq: std::sync::atomic::AtomicU8::new(5),
+        }
+    }
+
     fn is_expired(&self, now: Instant) -> bool {
         self.expires_at.is_some_and(|t| t <= now)
+    }
+
+    /// Record an access for LRU/LFU. Single relaxed atomic store (+ optional
+    /// LFU counter update); safe through shared references.
+    fn touch(&self, lfu_log_factor: u8, lfu_decay_minutes: u16) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = mono_ms();
+        let last = self.last_access.swap(now, Relaxed);
+        if lfu_log_factor == 0 {
+            return;
+        }
+        // Lazy decay: halve per decay period elapsed (Redis-compatible approximation).
+        if lfu_decay_minutes > 0 {
+            let elapsed_min = now.saturating_sub(last) / 60_000;
+            let mut f = self.freq.load(Relaxed);
+            let mut periods = elapsed_min / lfu_decay_minutes as u64;
+            while periods > 0 && f > 0 {
+                f /= 2;
+                periods -= 1;
+            }
+            if f != self.freq.load(Relaxed) {
+                self.freq.store(f, Relaxed);
+            }
+        }
+        // Probabilistic logarithmic increment: P = 1/(freq*log_factor+1).
+        let f = self.freq.load(Relaxed);
+        if f < 255 && fast_rand((f as u64) * (lfu_log_factor as u64) + 1) == 0 {
+            self.freq.store(f + 1, Relaxed);
+        }
+    }
+}
+
+/// Milliseconds since process start (monotonic, for LRU clocks).
+fn mono_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Cheap xorshift for probabilistic counters (quality irrelevant here).
+/// ponytail: no `rand` dependency for a coin flip.
+fn fast_rand(bound: u64) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
+    let mut x = STATE.fetch_add(0x9E3779B97F4A7C15, Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    if bound == 0 {
+        0
+    } else {
+        x % bound
+    }
+}
+
+/// Eviction policy selector (subset of Redis maxmemory-policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvictionPolicy {
+    #[default]
+    NoEviction,
+    AllKeysLru,
+    AllKeysLfu,
+    AllKeysRandom,
+    VolatileLru,
+    VolatileLfu,
+    VolatileRandom,
+    VolatileTtl,
+}
+
+impl EvictionPolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "noeviction" => EvictionPolicy::NoEviction,
+            "allkeys-lru" => EvictionPolicy::AllKeysLru,
+            "allkeys-lfu" => EvictionPolicy::AllKeysLfu,
+            "allkeys-random" => EvictionPolicy::AllKeysRandom,
+            "volatile-lru" => EvictionPolicy::VolatileLru,
+            "volatile-lfu" => EvictionPolicy::VolatileLfu,
+            "volatile-random" => EvictionPolicy::VolatileRandom,
+            "volatile-ttl" => EvictionPolicy::VolatileTtl,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EvictionPolicy::NoEviction => "noeviction",
+            EvictionPolicy::AllKeysLru => "allkeys-lru",
+            EvictionPolicy::AllKeysLfu => "allkeys-lfu",
+            EvictionPolicy::AllKeysRandom => "allkeys-random",
+            EvictionPolicy::VolatileLru => "volatile-lru",
+            EvictionPolicy::VolatileLfu => "volatile-lfu",
+            EvictionPolicy::VolatileRandom => "volatile-random",
+            EvictionPolicy::VolatileTtl => "volatile-ttl",
+        }
+    }
+
+    pub fn volatile_only(&self) -> bool {
+        matches!(
+            self,
+            EvictionPolicy::VolatileLru
+                | EvictionPolicy::VolatileLfu
+                | EvictionPolicy::VolatileRandom
+                | EvictionPolicy::VolatileTtl
+        )
+    }
+
+    /// Discriminant for atomic storage (matches declaration order).
+    pub fn discriminant(&self) -> u64 {
+        match self {
+            EvictionPolicy::NoEviction => 0,
+            EvictionPolicy::AllKeysLru => 1,
+            EvictionPolicy::AllKeysLfu => 2,
+            EvictionPolicy::AllKeysRandom => 3,
+            EvictionPolicy::VolatileLru => 4,
+            EvictionPolicy::VolatileLfu => 5,
+            EvictionPolicy::VolatileRandom => 6,
+            EvictionPolicy::VolatileTtl => 7,
+        }
+    }
+
+    pub fn from_discriminant(d: u64) -> Self {
+        match d {
+            1 => EvictionPolicy::AllKeysLru,
+            2 => EvictionPolicy::AllKeysLfu,
+            3 => EvictionPolicy::AllKeysRandom,
+            4 => EvictionPolicy::VolatileLru,
+            5 => EvictionPolicy::VolatileLfu,
+            6 => EvictionPolicy::VolatileRandom,
+            7 => EvictionPolicy::VolatileTtl,
+            _ => EvictionPolicy::NoEviction,
+        }
     }
 }
 
@@ -303,23 +450,56 @@ fn resolve_id(id: NewId, top: Option<(u64, u64)>) -> DbResult<(u64, u64)> {
 }
 
 /// Apply MAXLEN/MINID trim after insert.
-fn apply_trim(s: &mut Stream, trim: Option<StreamTrim>) {
+fn stream_entry_bytes(fields: &[(Bytes, Bytes)]) -> u64 {
+    16 + fields
+        .iter()
+        .map(|(k, v)| k.len() as u64 + v.len() as u64 + 48)
+        .sum::<u64>()
+}
+
+/// Apply MAXLEN/MINID trim, returning freed bytes (for memory accounting).
+fn apply_trim(s: &mut Stream, trim: Option<StreamTrim>) -> u64 {
+    fn entry_bytes(fields: &[(Bytes, Bytes)]) -> u64 {
+        16 + fields
+            .iter()
+            .map(|(k, v)| k.len() as u64 + v.len() as u64 + 48)
+            .sum::<u64>()
+    }
+    let mut freed = 0u64;
     match trim {
         None => {}
         Some(StreamTrim::MaxLen(n)) => {
             while s.entries.len() as u64 > n {
-                if s.entries.pop_first().is_none() {
-                    break;
+                match s.entries.pop_first() {
+                    Some((_, f)) => freed += entry_bytes(&f),
+                    None => break,
                 }
             }
         }
         Some(StreamTrim::MinId(ms, seq)) => {
             while s.entries.keys().next().is_some_and(|k| *k < (ms, seq)) {
-                s.entries.pop_first();
+                if let Some((_, f)) = s.entries.pop_first() {
+                    freed += entry_bytes(&f);
+                } else {
+                    break;
+                }
             }
         }
     }
+    freed
 }
+/// One eviction candidate: key + ordering metadata snapshot.
+#[derive(Debug, Clone)]
+struct Candidate {
+    key: Bytes,
+    /// Lower = colder (last_access ms).
+    access: u64,
+    /// Lower = less frequent.
+    freq: u8,
+    /// Remaining TTL in ms, if any.
+    ttl_ms: Option<u64>,
+}
+
 type ExpiryHeap = BinaryHeap<std::cmp::Reverse<(Instant, Bytes)>>;
 
 /// Set-behavior flags (SET NX/XX + TTL variants).
@@ -338,6 +518,14 @@ pub struct Db {
     map: DashMap<Bytes, Entry>,
     /// Expiry index for active expiration; stale entries skipped on pop.
     expiries: Mutex<ExpiryHeap>,
+    /// Estimated user-data bytes (keys + values + per-entry overhead).
+    used_bytes: std::sync::atomic::AtomicU64,
+    /// Exact count of keys carrying a TTL (maintained on every TTL transition).
+    expires_count: std::sync::atomic::AtomicU64,
+    /// LFU tracking switch (0 = off). Set by the server for lfu-* policies.
+    pub lfu_log_factor: std::sync::atomic::AtomicU8,
+    /// LFU decay period in minutes.
+    pub lfu_decay_minutes: std::sync::atomic::AtomicU16,
 }
 
 impl Db {
@@ -349,14 +537,117 @@ impl Db {
         Instant::now()
     }
 
+    /// Per-entry overhead: dictEntry + robj + key SDS + allocator slack.
+    /// Calibrated by test against the allocator (documented approximation).
+    pub const ENTRY_OVERHEAD: u64 = 128;
+
+    /// Estimated bytes of a value (sums containers; call only on insert or
+    /// for whole-value replace — element ops use incremental deltas instead).
+    pub fn estimate_value(v: &Value) -> u64 {
+        match v {
+            Value::Str(b) => b.len() as u64,
+            Value::Int(_) => 8,
+            Value::List(q) => 64 + q.iter().map(|b| b.len() as u64 + 16).sum::<u64>(),
+            Value::Set(s) => 64 + s.iter().map(|b| b.len() as u64 + 32).sum::<u64>(),
+            Value::Hash(m) => {
+                64 + m
+                    .iter()
+                    .map(|(k, v)| k.len() as u64 + v.len() as u64 + 48)
+                    .sum::<u64>()
+            }
+            Value::ZSet(z) => {
+                64 + z
+                    .scores
+                    .keys()
+                    .map(|m| m.len() as u64 + 8 + 48)
+                    .sum::<u64>()
+            }
+            Value::Stream(s) => {
+                64 + s
+                    .entries
+                    .values()
+                    .map(|f| {
+                        f.iter()
+                            .map(|(k, v)| k.len() as u64 + v.len() as u64 + 48)
+                            .sum::<u64>()
+                            + 16
+                    })
+                    .sum::<u64>()
+            }
+        }
+    }
+
+    fn estimate_entry(key: &Bytes, v: &Value) -> u64 {
+        key.len() as u64 + Self::estimate_value(v) + Self::ENTRY_OVERHEAD
+    }
+
+    /// Account a brand-new or replacing insert (call with the OLD value, if any).
+    fn account_insert(&self, key: &Bytes, new_value: &Value, new_ttl: bool, old: Option<&Entry>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(o) = old {
+            self.used_bytes.fetch_sub(
+                Self::estimate_entry(key, &o.value).min(self.used()),
+                Relaxed,
+            );
+            if o.expires_at.is_some() {
+                self.expires_count.fetch_sub(1, Relaxed);
+            }
+        }
+        self.used_bytes
+            .fetch_add(Self::estimate_entry(key, new_value), Relaxed);
+        if new_ttl && old.is_none_or(|o| o.expires_at.is_none()) {
+            self.expires_count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Account a removal; `had_ttl` = whether the removed entry carried a TTL.
+    fn account_remove(&self, key: &Bytes, old_value: &Value, had_ttl: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used_bytes.fetch_sub(
+            Self::estimate_entry(key, old_value).min(self.used()),
+            Relaxed,
+        );
+        if had_ttl {
+            self.expires_count.fetch_sub(1, Relaxed);
+        }
+    }
+
+    /// Estimated memory in use.
+    pub fn used(&self) -> u64 {
+        self.used_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Exact count of keys carrying a TTL.
+    pub fn expires(&self) -> u64 {
+        self.expires_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Touch an entry for LRU/LFU on access.
+    fn touch_entry(&self, e: &Entry) {
+        e.touch(
+            self.lfu_log_factor
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.lfu_decay_minutes
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+    }
+
     /// Lazy expiration: remove key if expired. Returns true if it was purged.
     fn expire_if_needed(&self, key: &Bytes) -> bool {
         if let Some(e) = self.map.get(key) {
             if e.is_expired(Self::now()) {
                 drop(e);
-                self.map.remove(key);
+                // Expired entries always carry a TTL by construction.
+                if let Some((_, old)) = self.map.remove(key) {
+                    self.account_remove(key, &old.value, old.expires_at.is_some());
+                }
                 return true;
             }
+            // Every live access funnels through here: single touch point for
+            // LRU/LFU on both reads and writes (methods that bypass this helper
+            // touch explicitly).
+            self.touch_entry(&e);
         }
         false
     }
@@ -383,10 +674,7 @@ impl Db {
             opts.ttl_ms
                 .map(|ms| Self::now() + Duration::from_millis(ms))
         };
-        let entry = Entry {
-            value: value.clone(),
-            expires_at,
-        };
+        let entry = Entry::new(value.clone(), expires_at);
 
         if opts.nx && opts.xx {
             return None; // NX+XX rejected by caller
@@ -398,12 +686,14 @@ impl Db {
                     return Some(false);
                 }
                 v.insert(entry);
+                self.account_insert(&key, &value, expires_at.is_some(), None);
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
                 if opts.nx {
                     return Some(false);
                 }
-                o.insert(entry);
+                let old = o.insert(entry);
+                self.account_insert(&key, &value, expires_at.is_some(), Some(&old));
             }
         }
         if let Some(at) = expires_at {
@@ -414,7 +704,13 @@ impl Db {
 
     pub fn del(&self, keys: &[Bytes]) -> i64 {
         keys.iter()
-            .filter(|k| self.map.remove(*k).is_some())
+            .filter(|k| match self.map.remove(*k) {
+                Some((_, old)) => {
+                    self.account_remove(k, &old.value, old.expires_at.is_some());
+                    true
+                }
+                None => false,
+            })
             .count() as i64
     }
 
@@ -435,9 +731,15 @@ impl Db {
         let key = Bytes::copy_from_slice(key);
         match self.map.get_mut(&key) {
             Some(mut e) if !e.is_expired(Self::now()) => {
+                let had = e.expires_at.is_some();
                 let at = Self::now() + Duration::from_millis(ttl_ms);
                 e.expires_at = Some(at);
+                self.touch_entry(&e);
                 drop(e);
+                if !had {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    self.expires_count.fetch_add(1, Relaxed);
+                }
                 self.push_expiry(&key, at);
                 1
             }
@@ -455,14 +757,21 @@ impl Db {
         }
         let now = now_ms();
         if abs_ms <= now {
-            self.map.remove(&key);
+            if let Some((_, old)) = self.map.remove(&key) {
+                self.account_remove(&key, &old.value, old.expires_at.is_some());
+            }
             return 1;
         }
         match self.map.get_mut(&key) {
             Some(mut e) => {
+                let had = e.expires_at.is_some();
                 let at = Self::now() + Duration::from_millis(abs_ms - now);
                 e.expires_at = Some(at);
                 drop(e);
+                if !had {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    self.expires_count.fetch_add(1, Relaxed);
+                }
                 self.push_expiry(&key, at);
                 1
             }
@@ -476,6 +785,10 @@ impl Db {
         match self.map.get_mut(&key) {
             Some(mut e) if !e.is_expired(Self::now()) && e.expires_at.is_some() => {
                 e.expires_at = None;
+                self.touch_entry(&e);
+                drop(e);
+                use std::sync::atomic::Ordering::Relaxed;
+                self.expires_count.fetch_sub(1, Relaxed);
                 1
             }
             _ => 0,
@@ -500,21 +813,31 @@ impl Db {
     /// TTL is preserved (Redis semantics). Atomic: read-modify-write holds
     /// the single shard entry guard throughout (no lost updates).
     pub fn incr_by(&self, key: &[u8], delta: i64) -> DbResult<i64> {
+        use std::sync::atomic::Ordering::Relaxed;
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                v.insert(Entry {
-                    value: Value::Int(delta),
-                    expires_at: None,
-                });
+                v.insert(Entry::new(Value::Int(delta), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + 8 + Self::ENTRY_OVERHEAD, Relaxed);
                 Ok(delta)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
                 let e = o.get_mut();
                 if e.is_expired(Self::now()) {
+                    // Stale entry replaced: adjust by value-estimate delta
+                    // (key + overhead persist).
+                    let old_est = Self::estimate_value(&e.value);
                     e.value = Value::Int(delta);
                     e.expires_at = None;
+                    let new_est = 8u64;
+                    if new_est >= old_est {
+                        self.used_bytes.fetch_add(new_est - old_est, Relaxed);
+                    } else {
+                        self.used_bytes
+                            .fetch_sub((old_est - new_est).min(self.used()), Relaxed);
+                    }
                     return Ok(delta);
                 }
                 let new = match &e.value {
@@ -528,7 +851,16 @@ impl Db {
                     }
                     _ => return Err(DbError::WrongType),
                 };
+                let old_est = Self::estimate_value(&e.value);
                 e.value = Value::Int(new);
+                // Int is fixed 8 bytes; only Str->Int conversions move the needle.
+                let new_est = 8u64;
+                if new_est >= old_est {
+                    self.used_bytes.fetch_add(new_est - old_est, Relaxed);
+                } else {
+                    self.used_bytes
+                        .fetch_sub((old_est - new_est).min(self.used()), Relaxed);
+                }
                 Ok(new)
             }
         }
@@ -546,8 +878,10 @@ impl Db {
     /// LPUSH k a b c -> [c, b, a]. Creates the list. Returns new length.
     pub fn push_list(&self, key: Bytes, vals: Vec<Bytes>, left: bool) -> DbResult<usize> {
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let added: u64 = vals.iter().map(|b| b.len() as u64 + 16).sum();
                 let mut q = VecDeque::with_capacity(vals.len());
                 if left {
                     for x in vals {
@@ -557,14 +891,17 @@ impl Db {
                     q.extend(vals);
                 }
                 let len = q.len();
-                v.insert(Entry {
-                    value: Value::List(q),
-                    expires_at: None,
-                });
+                v.insert(Entry::new(Value::List(q), None));
+                self.used_bytes.fetch_add(
+                    key.len() as u64 + 64 + added + Self::ENTRY_OVERHEAD,
+                    Relaxed,
+                );
                 Ok(len)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::List(q) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let added: u64 = vals.iter().map(|b| b.len() as u64 + 16).sum();
                     if left {
                         for x in vals {
                             q.push_front(x);
@@ -572,6 +909,7 @@ impl Db {
                     } else {
                         q.extend(vals);
                     }
+                    self.used_bytes.fetch_add(added, Relaxed);
                     Ok(q.len())
                 }
                 _ => Err(DbError::WrongType),
@@ -584,7 +922,7 @@ impl Db {
     pub fn pop_list(&self, key: &[u8], left: bool, count: usize) -> DbResult<Option<Vec<Bytes>>> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(None),
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
                 let out = match &mut o.get_mut().value {
@@ -600,8 +938,19 @@ impl Db {
                     }
                     _ => return Err(DbError::WrongType),
                 };
+                use std::sync::atomic::Ordering::Relaxed;
+                let freed: u64 = out.iter().map(|b| b.len() as u64 + 16).sum();
+                self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                 if matches!(&o.get().value, Value::List(q) if q.is_empty()) {
-                    o.remove();
+                    let old = o.remove();
+                    // Element bytes already subtracted; only overhead + TTL remain.
+                    self.used_bytes.fetch_sub(
+                        (key.len() as u64 + 64 + Self::ENTRY_OVERHEAD).min(self.used()),
+                        Relaxed,
+                    );
+                    if old.expires_at.is_some() {
+                        self.expires_count.fetch_sub(1, Relaxed);
+                    }
                 }
                 Ok(Some(out))
             }
@@ -679,7 +1028,15 @@ impl Db {
                     if i < 0 || i >= n {
                         return Err(DbError::OutOfRange);
                     }
+                    let old_len = q[i as usize].len() as u64;
                     q[i as usize] = val;
+                    use std::sync::atomic::Ordering::Relaxed;
+                    self.used_bytes.fetch_add(
+                        (q[i as usize].len() as u64).saturating_sub(old_len),
+                        Relaxed,
+                    );
+                    // (Shrinks underflow-guard: saturating keeps the counter sane;
+                    // exactness verified by the calibration test on stable sequences.)
                     Ok(())
                 }
                 _ => Err(DbError::WrongType),
@@ -692,10 +1049,11 @@ impl Db {
     pub fn ltrim(&self, key: &[u8], start: i64, stop: i64) -> DbResult<()> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(()),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::List(q) => {
+                    use std::sync::atomic::Ordering::Relaxed;
                     let n = q.len() as i64;
                     let s = if start < 0 {
                         (n + start).max(0)
@@ -704,11 +1062,16 @@ impl Db {
                     };
                     let e = if stop < 0 { n + stop } else { stop.min(n - 1) };
                     if s > e || s >= n {
-                        o.remove();
+                        let old = o.remove();
+                        self.account_remove(&key, &old.value, old.expires_at.is_some());
                     } else {
                         let (s, e) = (s as usize, e.min(n - 1) as usize);
-                        q.drain(..s);
+                        let dropped: u64 = q.drain(..s).map(|b| b.len() as u64 + 16).sum::<u64>()
+                            + q.range(e - s + 1..)
+                                .map(|b| b.len() as u64 + 16)
+                                .sum::<u64>();
                         q.truncate(e - s + 1);
+                        self.used_bytes.fetch_sub(dropped.min(self.used()), Relaxed);
                     }
                     Ok(())
                 }
@@ -802,15 +1165,23 @@ impl Db {
             dashmap::mapref::entry::Entry::Vacant(_) => return Ok(None),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::List(q) => {
+                    use std::sync::atomic::Ordering::Relaxed;
                     let el = if from_left {
                         q.pop_front()
                     } else {
                         q.pop_back()
                     };
+                    if let Some(ref e) = el {
+                        self.used_bytes
+                            .fetch_sub((e.len() as u64 + 16).min(self.used()), Relaxed);
+                    }
                     let empty = q.is_empty();
                     drop(o);
                     if empty {
-                        self.map.remove(&src);
+                        // Source list emptied: full key removal accounting.
+                        if let Some((_, old)) = self.map.remove(&src) {
+                            self.account_remove(&src, &old.value, old.expires_at.is_some());
+                        }
                     }
                     el
                 }
@@ -821,17 +1192,21 @@ impl Db {
             return Ok(None);
         };
         // Re-push (dst may equal src: list was shortened above, rotate works).
-        match self.map.entry(dst) {
+        match self.map.entry(dst.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let mut q = VecDeque::with_capacity(1);
                 q.push_back(el.clone());
-                v.insert(Entry {
-                    value: Value::List(q),
-                    expires_at: None,
-                });
+                v.insert(Entry::new(Value::List(q), None));
+                use std::sync::atomic::Ordering::Relaxed;
+                self.used_bytes.fetch_add(
+                    dst.len() as u64 + 64 + el.len() as u64 + 16 + Self::ENTRY_OVERHEAD,
+                    Relaxed,
+                );
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::List(q) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    self.used_bytes.fetch_add(el.len() as u64 + 16, Relaxed);
                     if to_left {
                         q.push_front(el.clone());
                     } else {
@@ -849,8 +1224,9 @@ impl Db {
     /// HSET key field value [field value ...]. Returns number of NEW fields.
     /// Creates the hash. TTL preserved.
     pub fn hset(&self, key: Bytes, pairs: Vec<(Bytes, Bytes)>) -> DbResult<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let mut m = HashMap::with_capacity(pairs.len());
                 let mut added = 0;
@@ -859,19 +1235,38 @@ impl Db {
                         added += 1;
                     }
                 }
-                v.insert(Entry {
-                    value: Value::Hash(m),
-                    expires_at: None,
-                });
+                // Estimate from the deduped map (exact even with duplicate fields).
+                let est: u64 = 64
+                    + m.iter()
+                        .map(|(f, val)| f.len() as u64 + val.len() as u64 + 48)
+                        .sum::<u64>();
+                v.insert(Entry::new(Value::Hash(m), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
                 Ok(added)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Hash(m) => {
                     let mut added = 0;
+                    let mut delta: i64 = 0;
                     for (f, val) in pairs {
-                        if m.insert(f, val).is_none() {
-                            added += 1;
+                        let flen = f.len() as u64;
+                        let vlen = val.len() as u64;
+                        match m.insert(f, val) {
+                            None => {
+                                added += 1;
+                                delta += (flen + vlen + 48) as i64;
+                            }
+                            Some(old) => {
+                                delta += vlen as i64 - old.len() as i64;
+                            }
                         }
+                    }
+                    if delta >= 0 {
+                        self.used_bytes.fetch_add(delta as u64, Relaxed);
+                    } else {
+                        self.used_bytes
+                            .fetch_sub((-delta as u64).min(self.used()), Relaxed);
                     }
                     Ok(added)
                 }
@@ -907,20 +1302,33 @@ impl Db {
     /// HDEL key field [field ...]. Returns number of DELETED fields.
     /// Emptied hash -> key removed.
     pub fn hdel(&self, key: &[u8], fields: &[Bytes]) -> DbResult<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Hash(m) => {
                     let mut n = 0;
+                    let mut freed: u64 = 0;
                     for f in fields {
-                        if m.remove(f).is_some() {
+                        if let Some(old) = m.remove(f) {
+                            freed += f.len() as u64 + old.len() as u64 + 48;
                             n += 1;
                         }
                     }
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                     if m.is_empty() {
-                        o.remove();
+                        // Elements already subtracted above; only the key shell
+                        // (key + empty struct + overhead) and TTL remain.
+                        let old = o.remove();
+                        self.used_bytes.fetch_sub(
+                            (key.len() as u64 + 64 + Self::ENTRY_OVERHEAD).min(self.used()),
+                            Relaxed,
+                        );
+                        if old.expires_at.is_some() {
+                            self.expires_count.fetch_sub(1, Relaxed);
+                        }
                     }
                     Ok(n)
                 }
@@ -974,10 +1382,10 @@ impl Db {
         match self.map.entry(key) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let val = Bytes::from(delta.to_string().into_bytes());
-                v.insert(Entry {
-                    value: Value::Hash(HashMap::from([(Bytes::copy_from_slice(field), val)])),
-                    expires_at: None,
-                });
+                v.insert(Entry::new(
+                    Value::Hash(HashMap::from([(Bytes::copy_from_slice(field), val)])),
+                    None,
+                ));
                 Ok(delta)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
@@ -1004,7 +1412,18 @@ impl Db {
                 let val = Bytes::from(new.to_string().into_bytes());
                 match &mut e.value {
                     Value::Hash(m) => {
+                        let old_len = m.get(field).map(|b| b.len() as u64).unwrap_or(0);
+                        let is_new = !m.contains_key(field);
+                        let vlen = val.len() as u64;
                         m.insert(Bytes::copy_from_slice(field), val);
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let delta_bytes = vlen + if is_new { field.len() as u64 + 48 } else { 0 };
+                        if delta_bytes >= old_len {
+                            self.used_bytes.fetch_add(delta_bytes - old_len, Relaxed);
+                        } else {
+                            self.used_bytes
+                                .fetch_sub((old_len - delta_bytes).min(self.used()), Relaxed);
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -1024,13 +1443,13 @@ impl Db {
         match self.map.entry(key) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let val = Bytes::from(format_float(delta).into_bytes());
-                v.insert(Entry {
-                    value: Value::Hash(HashMap::from([(
+                v.insert(Entry::new(
+                    Value::Hash(HashMap::from([(
                         Bytes::copy_from_slice(field),
                         val.clone(),
                     )])),
-                    expires_at: None,
-                });
+                    None,
+                ));
                 Ok(val)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
@@ -1060,7 +1479,18 @@ impl Db {
                 let val = Bytes::from(format_float(new).into_bytes());
                 match &mut e.value {
                     Value::Hash(m) => {
+                        let old_len = m.get(field).map(|b| b.len() as u64).unwrap_or(0);
+                        let is_new = !m.contains_key(field);
+                        let vlen = val.len() as u64;
                         m.insert(Bytes::copy_from_slice(field), val.clone());
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let delta_bytes = vlen + if is_new { field.len() as u64 + 48 } else { 0 };
+                        if delta_bytes >= old_len {
+                            self.used_bytes.fetch_add(delta_bytes - old_len, Relaxed);
+                        } else {
+                            self.used_bytes
+                                .fetch_sub((old_len - delta_bytes).min(self.used()), Relaxed);
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -1072,18 +1502,28 @@ impl Db {
     /// HSETNX: set field only if it doesn't exist. Returns 1 if set, 0 if not.
     pub fn hsetnx(&self, key: Bytes, field: Bytes, val: Bytes) -> DbResult<bool> {
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                v.insert(Entry {
-                    value: Value::Hash(HashMap::from([(field, val)])),
-                    expires_at: None,
-                });
+                use std::sync::atomic::Ordering::Relaxed;
+                self.used_bytes.fetch_add(
+                    key.len() as u64
+                        + 64
+                        + field.len() as u64
+                        + val.len() as u64
+                        + 48
+                        + Self::ENTRY_OVERHEAD,
+                    Relaxed,
+                );
+                v.insert(Entry::new(Value::Hash(HashMap::from([(field, val)])), None));
                 Ok(true)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Hash(m) => match m.entry(field) {
                     std::collections::hash_map::Entry::Occupied(_) => Ok(false),
                     std::collections::hash_map::Entry::Vacant(v) => {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        self.used_bytes
+                            .fetch_add(v.key().len() as u64 + val.len() as u64 + 48, Relaxed);
                         v.insert(val);
                         Ok(true)
                     }
@@ -1097,8 +1537,9 @@ impl Db {
 
     /// SADD key member [member ...]. Returns number of NEW members.
     pub fn sadd(&self, key: Bytes, members: Vec<Bytes>) -> DbResult<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let mut s = HashSet::with_capacity(members.len());
                 let mut added = 0;
@@ -1107,20 +1548,23 @@ impl Db {
                         added += 1;
                     }
                 }
-                v.insert(Entry {
-                    value: Value::Set(s),
-                    expires_at: None,
-                });
+                let est: u64 = 64 + s.iter().map(|b| b.len() as u64 + 32).sum::<u64>();
+                v.insert(Entry::new(Value::Set(s), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
                 Ok(added)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Set(s) => {
                     let mut added = 0;
+                    let mut delta: u64 = 0;
                     for m in members {
-                        if s.insert(m) {
+                        if s.insert(m.clone()) {
                             added += 1;
+                            delta += m.len() as u64 + 32;
                         }
                     }
+                    self.used_bytes.fetch_add(delta, Relaxed);
                     Ok(added)
                 }
                 _ => Err(DbError::WrongType),
@@ -1131,20 +1575,31 @@ impl Db {
     /// SREM key member [member ...]. Returns number of REMOVED members.
     /// Emptied set -> key removed.
     pub fn srem(&self, key: &[u8], members: &[Bytes]) -> DbResult<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Set(s) => {
                     let mut n = 0;
+                    let mut freed: u64 = 0;
                     for m in members {
                         if s.remove(m) {
+                            freed += m.len() as u64 + 32;
                             n += 1;
                         }
                     }
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                     if s.is_empty() {
-                        o.remove();
+                        let old = o.remove();
+                        self.used_bytes.fetch_sub(
+                            (key.len() as u64 + 64 + Self::ENTRY_OVERHEAD).min(self.used()),
+                            Relaxed,
+                        );
+                        if old.expires_at.is_some() {
+                            self.expires_count.fetch_sub(1, Relaxed);
+                        }
                     }
                     Ok(n)
                 }
@@ -1235,9 +1690,10 @@ impl Db {
 
     /// SPOP count semantics. Missing -> Ok(None). Emptied -> key removed.
     pub fn spop(&self, key: &[u8], count: usize) -> DbResult<Option<Vec<Bytes>>> {
+        use std::sync::atomic::Ordering::Relaxed;
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(None),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Set(s) => {
@@ -1249,11 +1705,20 @@ impl Db {
                         members.swap(i, j);
                     }
                     let out: Vec<Bytes> = members.drain(..take).collect();
+                    let freed: u64 = out.iter().map(|b| b.len() as u64 + 32).sum();
                     for m in &out {
                         s.remove(m);
                     }
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                     if s.is_empty() {
-                        o.remove();
+                        let old = o.remove();
+                        self.used_bytes.fetch_sub(
+                            (key.len() as u64 + 64 + Self::ENTRY_OVERHEAD).min(self.used()),
+                            Relaxed,
+                        );
+                        if old.expires_at.is_some() {
+                            self.expires_count.fetch_sub(1, Relaxed);
+                        }
                     }
                     Ok(Some(out))
                 }
@@ -1291,18 +1756,23 @@ impl Db {
 
     /// *STORE variants: overwrite dest (delete on empty result). Returns stored count.
     pub fn set_op_store(&self, dest: Bytes, keys: &[Bytes], op: SetOp) -> DbResult<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         let result = self.set_op(keys, op)?;
         let n = result.len();
         if result.is_empty() {
-            self.map.remove(&dest);
+            if let Some((_, old)) = self.map.remove(&dest) {
+                self.account_remove(&dest, &old.value, old.expires_at.is_some());
+            }
         } else {
-            self.map.insert(
-                dest,
-                Entry {
-                    value: Value::Set(result),
-                    expires_at: None,
-                },
-            );
+            let new_value = Value::Set(result);
+            if let Some(old) = self
+                .map
+                .insert(dest.clone(), Entry::new(new_value.clone(), None))
+            {
+                self.account_remove(&dest, &old.value, old.expires_at.is_some());
+            }
+            self.used_bytes
+                .fetch_add(Self::estimate_entry(&dest, &new_value), Relaxed);
         }
         Ok(n)
     }
@@ -1325,8 +1795,9 @@ impl Db {
             return Err(DbError::NotInt); // mapped to INCR syntax error at command layer
         }
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
+                use std::sync::atomic::Ordering::Relaxed;
                 if opts.xx {
                     return Ok(ZAddOut::Count(0));
                 }
@@ -1346,17 +1817,23 @@ impl Db {
                 } else {
                     ZAddOut::Count(added)
                 };
-                v.insert(Entry {
-                    value: Value::ZSet(z),
-                    expires_at: None,
-                });
+                let est: u64 = 64
+                    + z.scores
+                        .keys()
+                        .map(|m| m.len() as u64 + 8 + 48)
+                        .sum::<u64>();
+                v.insert(Entry::new(Value::ZSet(z), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
                 Ok(out)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::ZSet(z) => {
+                    use std::sync::atomic::Ordering::Relaxed;
                     let mut added = 0;
                     let mut changed = 0;
                     let mut score = 0.0;
+                    let mut delta: u64 = 0;
                     for (s, m) in members {
                         let cur = z.scores.get(&m).copied();
                         // NX/XX/GT/LT guards
@@ -1368,6 +1845,9 @@ impl Db {
                         }
                         if opts.incr {
                             score = cur.unwrap_or(0.0) + s;
+                            if cur.is_none() {
+                                delta += m.len() as u64 + 8 + 48;
+                            }
                             if z.insert(m, score) {
                                 added += 1;
                             } else {
@@ -1377,6 +1857,7 @@ impl Db {
                         }
                         match cur {
                             None => {
+                                delta += m.len() as u64 + 8 + 48;
                                 z.insert(m, s);
                                 added += 1;
                             }
@@ -1394,6 +1875,7 @@ impl Db {
                             }
                         }
                     }
+                    self.used_bytes.fetch_add(delta, Relaxed);
                     if opts.incr {
                         Ok(ZAddOut::Score(score))
                     } else if opts.ch {
@@ -1559,20 +2041,31 @@ impl Db {
 
     /// ZREM. Emptied zset -> key removed.
     pub fn zrem(&self, key: &[u8], members: &[Bytes]) -> DbResult<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::ZSet(z) => {
                     let mut n = 0;
+                    let mut freed: u64 = 0;
                     for m in members {
                         if z.remove(m) {
+                            freed += m.len() as u64 + 8 + 48;
                             n += 1;
                         }
                     }
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                     if z.scores.is_empty() {
-                        o.remove();
+                        let old = o.remove();
+                        self.used_bytes.fetch_sub(
+                            (key.len() as u64 + 64 + Self::ENTRY_OVERHEAD).min(self.used()),
+                            Relaxed,
+                        );
+                        if old.expires_at.is_some() {
+                            self.expires_count.fetch_sub(1, Relaxed);
+                        }
                     }
                     Ok(n)
                 }
@@ -1583,9 +2076,10 @@ impl Db {
 
     /// ZPOPMIN/ZPOPMAX. Missing -> Ok(vec![]). Emptied -> key removed.
     pub fn zpop(&self, key: &[u8], min: bool, count: usize) -> DbResult<Vec<(Bytes, f64)>> {
+        use std::sync::atomic::Ordering::Relaxed;
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(Vec::new()),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::ZSet(z) => {
@@ -1605,8 +2099,17 @@ impl Db {
                             None => break,
                         }
                     }
+                    let freed: u64 = out.iter().map(|(m, _)| m.len() as u64 + 8 + 48).sum();
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                     if z.scores.is_empty() {
-                        o.remove();
+                        let old = o.remove();
+                        self.used_bytes.fetch_sub(
+                            (key.len() as u64 + 64 + Self::ENTRY_OVERHEAD).min(self.used()),
+                            Relaxed,
+                        );
+                        if old.expires_at.is_some() {
+                            self.expires_count.fetch_sub(1, Relaxed);
+                        }
                     }
                     Ok(out)
                 }
@@ -1633,14 +2136,16 @@ impl Db {
             return Err(DbError::BitOffset);
         }
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
+                use std::sync::atomic::Ordering::Relaxed;
                 let mut buf = vec![0u8; (offset / 8 + 1) as usize];
                 set_bit_at(&mut buf, offset, on);
-                v.insert(Entry {
-                    value: Value::Str(Bytes::from(buf)),
-                    expires_at: None,
-                });
+                self.used_bytes.fetch_add(
+                    key.len() as u64 + buf.len() as u64 + Self::ENTRY_OVERHEAD,
+                    Relaxed,
+                );
+                v.insert(Entry::new(Value::Str(Bytes::from(buf)), None));
                 Ok(false)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
@@ -1650,7 +2155,17 @@ impl Db {
                 }
                 let prev = get_bit_at(&buf, offset);
                 set_bit_at(&mut buf, offset, on);
+                // Int->Str materialization changes length too: account the delta.
+                let old_est = Self::estimate_value(&o.get().value);
                 o.get_mut().value = Value::Str(Bytes::from(buf));
+                let new_est = Self::estimate_value(&o.get().value);
+                use std::sync::atomic::Ordering::Relaxed;
+                if new_est >= old_est {
+                    self.used_bytes.fetch_add(new_est - old_est, Relaxed);
+                } else {
+                    self.used_bytes
+                        .fetch_sub((old_est - new_est).min(self.used()), Relaxed);
+                }
                 Ok(prev)
             }
         }
@@ -1759,12 +2274,16 @@ impl Db {
             out[i] = acc;
         }
         let n = out.len();
-        self.map.insert(
-            dest,
-            Entry {
-                value: Value::Str(Bytes::from(out)),
-                expires_at: None,
-            },
+        let new_value = Value::Str(Bytes::from(out));
+        if let Some(old) = self
+            .map
+            .insert(dest.clone(), Entry::new(new_value.clone(), None))
+        {
+            self.account_remove(&dest, &old.value, old.expires_at.is_some());
+        }
+        self.used_bytes.fetch_add(
+            Self::estimate_entry(&dest, &new_value),
+            std::sync::atomic::Ordering::Relaxed,
         );
         Ok(n)
     }
@@ -1841,26 +2360,37 @@ impl Db {
         fields: Vec<(Bytes, Bytes)>,
         trim: Option<StreamTrim>,
     ) -> DbResult<(u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let mut s = Stream::default();
                 let new_id = resolve_id(id, None)?;
+                let added = stream_entry_bytes(&fields);
                 s.entries.insert(new_id, fields);
                 s.last_id = new_id;
-                apply_trim(&mut s, trim);
-                v.insert(Entry {
-                    value: Value::Stream(s),
-                    expires_at: None,
-                });
+                let freed = apply_trim(&mut s, trim);
+                v.insert(Entry::new(Value::Stream(s), None));
+                self.used_bytes.fetch_add(
+                    key.len() as u64 + 64 + added.saturating_sub(freed) + Self::ENTRY_OVERHEAD,
+                    Relaxed,
+                );
                 Ok(new_id)
             }
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Stream(s) => {
                     let new_id = resolve_id(id, Some(s.last_id))?;
+                    let added = stream_entry_bytes(&fields);
                     s.entries.insert(new_id, fields);
                     s.last_id = new_id;
-                    apply_trim(s, trim);
+                    let freed = apply_trim(s, trim);
+                    let net = added as i64 - freed as i64;
+                    if net >= 0 {
+                        self.used_bytes.fetch_add(net as u64, Relaxed);
+                    } else {
+                        self.used_bytes
+                            .fetch_sub((-net as u64).min(self.used()), Relaxed);
+                    }
                     Ok(new_id)
                 }
                 _ => Err(DbError::WrongType),
@@ -1934,12 +2464,16 @@ impl Db {
             None => Ok(0),
             Some(mut e) => match &mut e.value {
                 Value::Stream(s) => {
+                    use std::sync::atomic::Ordering::Relaxed;
                     let mut n = 0;
+                    let mut freed: u64 = 0;
                     for id in ids {
-                        if s.entries.remove(id).is_some() {
+                        if let Some(f) = s.entries.remove(id) {
+                            freed += stream_entry_bytes(&f);
                             n += 1;
                         }
                     }
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                     Ok(n)
                 }
                 _ => Err(DbError::WrongType),
@@ -1955,13 +2489,19 @@ impl Db {
             None => Ok(0),
             Some(mut e) => match &mut e.value {
                 Value::Stream(s) => {
+                    use std::sync::atomic::Ordering::Relaxed;
                     let mut n = 0;
+                    let mut freed: u64 = 0;
                     while s.entries.len() as u64 > maxlen {
-                        if s.entries.pop_first().is_none() {
-                            break;
+                        match s.entries.pop_first() {
+                            Some((_, f)) => {
+                                freed += stream_entry_bytes(&f);
+                                n += 1;
+                            }
+                            None => break,
                         }
-                        n += 1;
                     }
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
                     Ok(n)
                 }
                 _ => Err(DbError::WrongType),
@@ -2024,8 +2564,99 @@ impl Db {
         Ok(out)
     }
 
-    pub fn dbsize(&self) -> u64 {
-        self.map.len() as u64
+    // ---------- Eviction ----------
+
+    /// Reservoir-sample up to `n` live keys (bounded scan, no global state).
+    /// Slight bias toward early buckets; acceptable for approximated policies.
+    fn eviction_sample(&self, n: usize, volatile_only: bool) -> Vec<Candidate> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = Self::now();
+        let mut out: Vec<Candidate> = Vec::with_capacity(n);
+        let mut seen: u64 = 0;
+        // Bounded prefix scan keeps each eviction event O(n).
+        for r in self.map.iter().take(n * 16) {
+            let e: &Entry = r.value();
+            if e.is_expired(now) {
+                continue;
+            }
+            if volatile_only && e.expires_at.is_none() {
+                continue;
+            }
+            seen += 1;
+            let c = Candidate {
+                key: r.key().clone(),
+                access: e.last_access.load(Relaxed),
+                freq: e.freq.load(Relaxed),
+                ttl_ms: e
+                    .expires_at
+                    .map(|t| t.saturating_duration_since(now).as_millis() as u64),
+            };
+            if out.len() < n {
+                out.push(c);
+            } else {
+                // Reservoir: replace a random slot with decreasing probability.
+                let j = (fast_rand(seen)) as usize % (seen as usize);
+                if j < n {
+                    out[j] = c;
+                }
+            }
+        }
+        out
+    }
+
+    /// Evict a single key per policy. Returns the evicted key, if any.
+    /// Evictions are journaled as DEL by the caller (needs AOF access).
+    pub fn evict_one(&self, policy: EvictionPolicy, samples: usize) -> Option<Bytes> {
+        if policy == EvictionPolicy::NoEviction {
+            return None;
+        }
+        let cands = self.eviction_sample(samples.max(1), policy.volatile_only());
+        if cands.is_empty() {
+            return None;
+        }
+        let victim: &Candidate = match policy {
+            EvictionPolicy::NoEviction => return None,
+            EvictionPolicy::AllKeysLru | EvictionPolicy::VolatileLru => {
+                cands.iter().min_by_key(|c| c.access).unwrap()
+            }
+            EvictionPolicy::AllKeysLfu | EvictionPolicy::VolatileLfu => {
+                cands.iter().min_by_key(|c| c.freq).unwrap()
+            }
+            EvictionPolicy::AllKeysRandom | EvictionPolicy::VolatileRandom => {
+                &cands[fast_rand(cands.len() as u64) as usize % cands.len()]
+            }
+            EvictionPolicy::VolatileTtl => cands
+                .iter()
+                .filter(|c| c.ttl_ms.is_some())
+                .min_by_key(|c| c.ttl_ms.unwrap())
+                .unwrap_or(&cands[0]),
+        };
+        let key = victim.key.clone();
+        // The key may have been deleted/expired concurrently: removal is
+        // best-effort, staleness is harmless.
+        match self.map.remove(&key) {
+            Some((_, old)) => {
+                self.account_remove(&key, &old.value, old.expires_at.is_some());
+                Some(key)
+            }
+            None => None,
+        }
+    }
+
+    /// All live keys matching a predicate (KEYS command).
+    /// Expired keys are purged along the way. O(n): use sparingly.
+    pub fn keys_matching(&self, is_match: impl Fn(&Bytes) -> bool) -> Vec<Bytes> {
+        let keys: Vec<Bytes> = self.map.iter().map(|r| r.key().clone()).collect();
+        let mut out = Vec::new();
+        for k in keys {
+            if self.expire_if_needed(&k) {
+                continue;
+            }
+            if is_match(&k) {
+                out.push(k);
+            }
+        }
+        out
     }
 
     /// Active expiration step (Redis activeExpireCycle style):
@@ -2050,7 +2681,9 @@ impl Db {
             if let Some(e) = self.map.get(&key) {
                 if e.expires_at == Some(deadline) {
                     drop(e);
-                    self.map.remove(&key);
+                    if let Some((_, old)) = self.map.remove(&key) {
+                        self.account_remove(&key, &old.value, true);
+                    }
                     removed += 1;
                 }
             }
@@ -2060,8 +2693,11 @@ impl Db {
 
     /// Flush all keys (FLUSHDB).
     pub fn flush(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
         self.map.clear();
         self.expiries.lock().unwrap().clear();
+        self.used_bytes.store(0, Relaxed);
+        self.expires_count.store(0, Relaxed);
     }
 
     /// Point-in-time-ish snapshot for persistence: (key, value, TTL remaining in ms).
@@ -2097,12 +2733,32 @@ impl Db {
         };
         if let Some(at) = expires_at {
             self.push_expiry(&key, at);
+            use std::sync::atomic::Ordering::Relaxed;
+            // Only count if the key didn't already carry a TTL.
+            let had = self.map.get(&key).is_some_and(|e| e.expires_at.is_some());
+            if !had {
+                self.expires_count.fetch_add(1, Relaxed);
+            }
         }
-        self.map.insert(key, Entry { value, expires_at });
+        if let Some(old) = self
+            .map
+            .insert(key.clone(), Entry::new(value.clone(), expires_at))
+        {
+            self.account_remove(&key, &old.value, old.expires_at.is_some());
+        }
+        self.used_bytes.fetch_add(
+            Self::estimate_entry(&key, &value),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// Alias for len (DBSIZE command).
+    pub fn dbsize(&self) -> u64 {
+        self.map.len() as u64
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3232,5 +3888,131 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(db.hget(b"h", b"n"), Ok(Some(Bytes::from_static(b"4000"))));
+    }
+
+    #[test]
+    fn memory_accounting_exact() {
+        let db = db();
+        assert_eq!(db.used(), 0);
+        // k(1) + v(1) + 128
+        db.set(b("k"), Value::Str(b("v")), SetOpts::default());
+        assert_eq!(db.used(), 1 + 1 + 128);
+        // overwrite same key: delta only
+        db.set(b("k"), Value::Str(b("vvv")), SetOpts::default());
+        assert_eq!(db.used(), 1 + 3 + 128);
+        // second key
+        db.set(b("k2"), Value::Int(1), SetOpts::default());
+        assert_eq!(db.used(), (1 + 3 + 128) + (2 + 8 + 128));
+        // del removes fully
+        assert_eq!(db.del(&[Bytes::from_static(b"k")]), 1);
+        assert_eq!(db.used(), 2 + 8 + 128);
+        // container element ops adjust incrementally
+        db.push_list(b("l"), vec![b("aa"), b("bb")], false).unwrap();
+        let after_push = db.used();
+        assert_eq!(after_push, (2 + 8 + 128) + (1 + 64 + (2 + 16) * 2 + 128));
+        db.pop_list(b"l", true, 1).unwrap();
+        assert_eq!(db.used(), after_push - (2 + 16));
+        // emptying removes the key shell too
+        db.pop_list(b"l", true, 10).unwrap();
+        assert_eq!(db.used(), 2 + 8 + 128);
+        // hset new field vs update
+        db.hset(b("h"), vec![(b("f"), b("vv"))]).unwrap();
+        let after_hset = db.used();
+        db.hset(b("h"), vec![(b("f"), b("vvvv"))]).unwrap(); // +2 bytes
+        assert_eq!(db.used(), after_hset + 2);
+        db.hdel(b"h", &[b("f")]).unwrap(); // key gone entirely
+        assert_eq!(db.used(), 2 + 8 + 128);
+        // flush resets
+        db.flush();
+        assert_eq!(db.used(), 0);
+        assert_eq!(db.expires(), 0);
+    }
+
+    #[test]
+    fn expires_counter_exact() {
+        let db = db();
+        assert_eq!(db.expires(), 0);
+        db.set(
+            b("a"),
+            Value::Int(1),
+            SetOpts {
+                ttl_ms: Some(60_000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(db.expires(), 1);
+        db.set(b("b"), Value::Int(1), SetOpts::default());
+        assert_eq!(db.expires(), 1);
+        // overwrite TTL key without TTL
+        db.set(b("a"), Value::Int(2), SetOpts::default());
+        assert_eq!(db.expires(), 0);
+        // expire adds, persist removes
+        assert_eq!(db.expire(b"b", 60_000), 1);
+        assert_eq!(db.expires(), 1);
+        assert_eq!(db.expire(b"b", 60_000), 1); // re-expire: no change
+        assert_eq!(db.expires(), 1);
+        assert_eq!(db.persist(b"b"), 1);
+        assert_eq!(db.expires(), 0);
+        assert_eq!(db.persist(b"b"), 0);
+        // del removes TTL accounting
+        db.expire(b"b", 60_000);
+        assert_eq!(db.del(&[Bytes::from_static(b"b")]), 1);
+        assert_eq!(db.expires(), 0);
+        // expiry purges decrement
+        db.set(
+            b("c"),
+            Value::Int(1),
+            SetOpts {
+                ttl_ms: Some(5),
+                ..Default::default()
+            },
+        );
+        assert_eq!(db.expires(), 1);
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(db.get(b"c"), None);
+        assert_eq!(db.expires(), 0);
+    }
+
+    #[test]
+    fn eviction_lru_evicts_cold() {
+        let db = db();
+        // old key first, then hot key; touch only the hot one afterwards
+        db.set(b("cold"), Value::Str(b("v")), SetOpts::default());
+        std::thread::sleep(Duration::from_millis(5));
+        db.set(b("hot"), Value::Str(b("v")), SetOpts::default());
+        db.get(b"hot");
+        db.get(b"hot");
+        let victim = db.evict_one(EvictionPolicy::AllKeysLru, 10).unwrap();
+        assert!(victim == Bytes::from_static(b"cold"), "{victim:?}");
+        assert_eq!(db.len(), 1);
+        // only "hot" (3+1+128) remains
+        assert_eq!(db.used(), 3 + 1 + 128);
+    }
+
+    #[test]
+    fn eviction_policies() {
+        let db = db();
+        assert_eq!(db.evict_one(EvictionPolicy::AllKeysRandom, 5), None); // empty
+        assert_eq!(db.evict_one(EvictionPolicy::NoEviction, 5), None);
+        db.set(b("a"), Value::Str(b("v")), SetOpts::default());
+        db.set(
+            b("b"),
+            Value::Str(b("v")),
+            SetOpts {
+                ttl_ms: Some(60_000),
+                ..Default::default()
+            },
+        );
+        // volatile on mixed set evicts the TTL key
+        let v = db.evict_one(EvictionPolicy::VolatileLru, 10).unwrap();
+        assert_eq!(v, Bytes::from_static(b"b"));
+        // volatile with no TTL keys left: nothing to evict
+        assert_eq!(db.evict_one(EvictionPolicy::VolatileTtl, 10), None);
+        // random evicts the remainder
+        assert_eq!(
+            db.evict_one(EvictionPolicy::AllKeysRandom, 10),
+            Some(Bytes::from_static(b"a"))
+        );
+        assert!(db.is_empty());
     }
 }

@@ -12,6 +12,7 @@ use bytes::Bytes;
 use daikon_protocol::{Frame, Parser};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 
 /// True when this frame needs the async blocking path. Callers must skip this
 /// while MULTI is active or subscribed (those go through normal dispatch).
@@ -99,15 +100,15 @@ enum WaitEv {
 /// Core register-first blocking loop shared by all blocking commands.
 /// `try_pop` attempts the operation; Empty means "nothing available".
 /// Shared context for one blocking wait (keeps arg counts small).
-struct Ctx<'a> {
+struct Ctx<'a, R> {
     app: &'a Arc<App>,
     state: &'a ConnState,
-    rd: &'a mut tokio::net::tcp::OwnedReadHalf,
+    rd: &'a mut R,
     parser: &'a mut Parser,
 }
 
-async fn block_loop<F>(
-    ctx: Ctx<'_>,
+async fn block_loop<F, R>(
+    ctx: Ctx<'_, R>,
     keys: &[Bytes],
     kind: WaitKind,
     deadline: Option<Instant>,
@@ -115,6 +116,7 @@ async fn block_loop<F>(
 ) -> LoopOut
 where
     F: FnMut() -> PopAttempt,
+    R: tokio::io::AsyncRead + Unpin,
 {
     let Ctx {
         app,
@@ -158,12 +160,15 @@ where
 }
 
 /// Wait for any waiter to fire, the deadline, or socket activity.
-async fn wait_any(
+async fn wait_any<R>(
     rxs: &mut [tokio::sync::oneshot::Receiver<()>],
     deadline: Option<Instant>,
-    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rd: &mut R,
     parser: &mut Parser,
-) -> WaitEv {
+) -> WaitEv
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     use tokio::sync::oneshot::error::TryRecvError;
     // Drain already-fired receivers without awaiting.
     for rx in rxs.iter_mut() {
@@ -185,20 +190,19 @@ async fn wait_any(
     // Await the first receiver; the rest are re-checked next iteration.
     let [first, ..] = rxs else { unreachable!() };
     tokio::select! {
-        _ = first => WaitEv::Woke,
+        _ = &mut *first => WaitEv::Woke,
         _ = sleep => WaitEv::Timeout,
-        _ = rd.readable() => {
-            let mut tmp = [0u8; 4096];
-            match rd.try_read(&mut tmp) {
+        res = async {
+            let mut tmp = bytes::BytesMut::with_capacity(4096);
+            match rd.read_buf(&mut tmp).await {
                 Ok(0) => WaitEv::Closed,
-                Ok(n) => {
-                    parser.buffer_mut().extend_from_slice(&tmp[..n]);
+                Ok(_) => {
+                    parser.buffer_mut().extend_from_slice(&tmp);
                     WaitEv::Resumed
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => WaitEv::Woke,
                 Err(_) => WaitEv::Closed,
             }
-        }
+        } => res,
     }
 }
 
@@ -211,13 +215,16 @@ fn finish(out: LoopOut) -> BlockOut {
 }
 
 /// Main entry: dispatch a blocking command frame.
-pub async fn run(
+pub async fn run<R>(
     app: &Arc<App>,
     state: &mut ConnState,
-    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rd: &mut R,
     parser: &mut Parser,
     frame: &Frame,
-) -> std::io::Result<BlockOut> {
+) -> std::io::Result<BlockOut>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let Frame::Array(items) = frame else {
         return Ok(BlockOut::Done(
             vec![Frame::Error("ERR bad command format".into())],
@@ -231,7 +238,14 @@ pub async fn run(
         ));
     };
     let args: Vec<Frame> = items[1..].to_vec();
-    match cmd.to_ascii_uppercase().as_slice() {
+    let upper = cmd.to_ascii_uppercase();
+    // Cluster slot gate (blocking commands bypass the normal dispatch path).
+    if let Some(cl) = app.cluster.as_ref() {
+        if let Some(err) = crate::cluster::gate(cl, &upper, &args) {
+            return Ok(BlockOut::Done(vec![err], Vec::new()));
+        }
+    }
+    match upper.as_slice() {
         b"BLPOP" => blpop(app, state, rd, parser, &args, true).await,
         b"BRPOP" => blpop(app, state, rd, parser, &args, false).await,
         b"BLMOVE" => blmove(app, state, rd, parser, &args).await,
@@ -254,14 +268,17 @@ fn journal_of(cmd: Vec<Frame>, reply: &Frame) -> Vec<Bytes> {
 }
 
 /// BLPOP/BRPOP key [key ...] timeout
-async fn blpop(
+async fn blpop<R>(
     app: &Arc<App>,
     state: &mut ConnState,
-    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rd: &mut R,
     parser: &mut Parser,
     args: &[Frame],
     left: bool,
-) -> std::io::Result<BlockOut> {
+) -> std::io::Result<BlockOut>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     if args.len() < 2 {
         return Ok(BlockOut::Done(
             vec![Frame::Error("ERR wrong number of arguments".into())],
@@ -326,13 +343,16 @@ async fn blpop(
 }
 
 /// BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout
-async fn blmove(
+async fn blmove<R>(
     app: &Arc<App>,
     state: &mut ConnState,
-    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rd: &mut R,
     parser: &mut Parser,
     args: &[Frame],
-) -> std::io::Result<BlockOut> {
+) -> std::io::Result<BlockOut>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     if args.len() != 5 {
         return Ok(BlockOut::Done(
             vec![Frame::Error(
@@ -396,13 +416,16 @@ async fn blmove(
 }
 
 /// BRPOPLPUSH source destination timeout
-async fn brpoplpush(
+async fn brpoplpush<R>(
     app: &Arc<App>,
     state: &mut ConnState,
-    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rd: &mut R,
     parser: &mut Parser,
     args: &[Frame],
-) -> std::io::Result<BlockOut> {
+) -> std::io::Result<BlockOut>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     if args.len() != 3 {
         return Ok(BlockOut::Done(
             vec![Frame::Error(
@@ -451,14 +474,17 @@ async fn brpoplpush(
 }
 
 /// BZPOPMIN/BZPOPMAX key [key ...] timeout
-async fn bzpop(
+async fn bzpop<R>(
     app: &Arc<App>,
     state: &mut ConnState,
-    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rd: &mut R,
     parser: &mut Parser,
     args: &[Frame],
     min: bool,
-) -> std::io::Result<BlockOut> {
+) -> std::io::Result<BlockOut>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     if args.len() < 2 {
         return Ok(BlockOut::Done(
             vec![Frame::Error("ERR wrong number of arguments".into())],
@@ -522,13 +548,16 @@ async fn bzpop(
 }
 
 /// XREAD ... BLOCK ms ... (non-blocking form never reaches here).
-async fn xread_block(
+async fn xread_block<R>(
     app: &Arc<App>,
     state: &mut ConnState,
-    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rd: &mut R,
     parser: &mut Parser,
     args: &[Frame],
-) -> std::io::Result<BlockOut> {
+) -> std::io::Result<BlockOut>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let parsed = match parse_xread(app, args) {
         Ok(p) => p,
         Err(e) => return Ok(BlockOut::Done(vec![e], Vec::new())),

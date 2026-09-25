@@ -22,6 +22,8 @@ pub struct App {
     pub aof: std::sync::Mutex<Option<daikon_persistence::AofHandle>>,
     /// Pub/Sub broker (channels + patterns).
     pub pubsub: crate::pubsub::Broker,
+    /// Named users for ACL (default user always present).
+    pub users: dashmap::DashMap<String, std::sync::Arc<crate::acl::AclUser>>,
     /// Lua script cache: sha1-hex -> source.
     pub scripts: crate::scripting::ScriptCache,
     /// Waker registry for blocking commands.
@@ -30,6 +32,166 @@ pub struct App {
     /// EXEC hold it exclusively. All critical sections are synchronous
     /// (no .await under guard), so no deadlock is possible.
     pub atomic_lock: parking_lot::RwLock<()>,
+    /// Total commands executed (INFO stats).
+    pub total_commands: AtomicU64,
+    /// Slow command log.
+    pub slowlog: SlowLog,
+    /// Connected clients registry (CLIENT LIST).
+    pub clients: dashmap::DashMap<u64, std::sync::Arc<ClientInfo>>,
+    /// Memory cap in bytes, 0 = unlimited (CONFIG GET/SET maxmemory).
+    pub maxmemory: AtomicU64,
+    /// Eviction policy discriminant (see EvictionPolicy order below).
+    pub maxmemory_policy: AtomicU64,
+    /// Eviction sample size (CONFIG maxmemory-samples).
+    pub maxmemory_samples: AtomicU64,
+    /// Instantaneous ops/sec snapshot (refreshed by the 1s cron).
+    pub inst_ops: AtomicU64,
+    ops_snap: AtomicU64,
+    ops_snap_time: AtomicU64,
+    /// Cluster state (None = standalone; CLUSTER replies disabled error).
+    pub cluster: Option<crate::cluster::ClusterState>,
+}
+
+/// One connected client (for CLIENT LIST).
+pub struct ClientInfo {
+    pub id: u64,
+    pub addr: String,
+    pub name: parking_lot::Mutex<String>,
+    pub last_cmd: parking_lot::Mutex<String>,
+    pub idle_since: AtomicU64,
+    pub connected_at: u64,
+    pub subs: AtomicU64,
+    pub psubs: AtomicU64,
+    /// Queued MULTI depth, -1 when not in a transaction.
+    pub multi: std::sync::atomic::AtomicI64,
+}
+
+impl ClientInfo {
+    pub fn new(id: u64, addr: String) -> Self {
+        let now = now_unix();
+        Self {
+            id,
+            addr,
+            name: parking_lot::Mutex::new(String::new()),
+            last_cmd: parking_lot::Mutex::new(String::new()),
+            idle_since: AtomicU64::new(now),
+            connected_at: now,
+            subs: AtomicU64::new(0),
+            psubs: AtomicU64::new(0),
+            multi: std::sync::atomic::AtomicI64::new(-1),
+        }
+    }
+
+    pub fn last_cmd(&self) -> String {
+        self.last_cmd.lock().clone()
+    }
+}
+
+/// Slow command log (bounded ring).
+pub struct SlowLog {
+    entries: parking_lot::Mutex<std::collections::VecDeque<SlowEntry>>,
+    next_id: AtomicU64,
+    pub max_len: AtomicU64,
+    pub slower_than: AtomicU64, // microseconds; u64::MAX = disabled
+}
+
+pub struct SlowEntry {
+    pub id: u64,
+    pub timestamp: u64,
+    pub micros: u64,
+    pub args: Vec<bytes::Bytes>,
+    pub peer: String,
+    pub client_name: String,
+}
+
+impl Default for SlowLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlowLog {
+    pub fn new() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            next_id: AtomicU64::new(0),
+            max_len: AtomicU64::new(128),
+            slower_than: AtomicU64::new(10_000),
+        }
+    }
+
+    pub fn push(
+        &self,
+        micros: u64,
+        timestamp: u64,
+        args: &[daikon_protocol::Frame],
+        peer: &str,
+        client_name: &str,
+    ) {
+        if micros < self.slower_than.load(Ordering::Relaxed) {
+            return;
+        }
+        let max = self.max_len.load(Ordering::Relaxed) as usize;
+        if max == 0 {
+            return;
+        }
+        let mut logged: Vec<bytes::Bytes> = Vec::with_capacity(args.len().min(32));
+        for f in args.iter().take(32) {
+            if let daikon_protocol::Frame::Bulk(b) = f {
+                logged.push(if b.len() > 128 {
+                    bytes::Bytes::copy_from_slice(&b[..128])
+                } else {
+                    b.clone()
+                });
+            }
+        }
+        let mut entries = self.entries.lock();
+        entries.push_back(SlowEntry {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            timestamp,
+            micros,
+            args: logged,
+            peer: peer.to_string(),
+            client_name: client_name.to_string(),
+        });
+        while entries.len() > max {
+            entries.pop_front();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
+
+    pub fn reset(&self) {
+        self.entries.lock().clear();
+    }
+
+    pub fn get(&self, count: usize) -> Vec<SlowEntry> {
+        // Newest first, like Redis SLOWLOG GET.
+        self.entries
+            .lock()
+            .iter()
+            .rev()
+            .take(count)
+            .map(clone_entry)
+            .collect()
+    }
+}
+
+fn clone_entry(e: &SlowEntry) -> SlowEntry {
+    SlowEntry {
+        id: e.id,
+        timestamp: e.timestamp,
+        micros: e.micros,
+        args: e.args.clone(),
+        peer: e.peer.clone(),
+        client_name: e.client_name.clone(),
+    }
 }
 
 pub fn now_unix() -> u64 {
@@ -39,9 +201,51 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Seconds since process start (INFO uptime).
+pub fn uptime_secs() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<u64> = OnceLock::new();
+    now_unix() - *START.get_or_init(now_unix)
+}
+
+/// Parse cluster topology when enabled (fail-closed on bad config).
+fn build_cluster(cfg: &Config) -> Option<crate::cluster::ClusterState> {
+    if !cfg.cluster_enabled {
+        return None;
+    }
+    let owned = crate::cluster::parse_ranges(&cfg.cluster_slots)
+        .unwrap_or_else(|e| panic!("invalid cluster-slots: {e}"));
+    let peers = crate::cluster::parse_peers(&cfg.cluster_peers)
+        .unwrap_or_else(|e| panic!("invalid cluster-peers: {e}"));
+    let announce_ip = if cfg.cluster_announce_ip.is_empty() {
+        cfg.bind.clone()
+    } else {
+        cfg.cluster_announce_ip.clone()
+    };
+    Some(crate::cluster::ClusterState {
+        id: crate::cluster::node_id(cfg),
+        announce_ip,
+        announce_port: cfg.port,
+        owned,
+        peers,
+    })
+}
+
 pub fn build_app(cfg: Config) -> Arc<App> {
-    Arc::new(App {
+    let maxmemory = crate::config::parse_mem_size(&cfg.maxmemory).unwrap_or_else(|| {
+        tracing::warn!("invalid maxmemory '{}', using 0 (unlimited)", cfg.maxmemory);
+        0
+    });
+    let policy = daikon_core::EvictionPolicy::parse(&cfg.maxmemory_policy).unwrap_or_else(|| {
+        tracing::warn!(
+            "invalid maxmemory-policy '{}', using noeviction",
+            cfg.maxmemory_policy
+        );
+        daikon_core::EvictionPolicy::NoEviction
+    });
+    let app = Arc::new(App {
         db: daikon_core::Db::new(),
+        cluster: build_cluster(&cfg),
         cfg,
         dirty: AtomicU64::new(0),
         last_save: AtomicU64::new(now_unix()),
@@ -50,10 +254,71 @@ pub fn build_app(cfg: Config) -> Arc<App> {
         aof_base_size: AtomicU64::new(0),
         aof: std::sync::Mutex::new(None),
         pubsub: crate::pubsub::Broker::default(),
+        users: dashmap::DashMap::new(),
         scripts: crate::scripting::ScriptCache::default(),
         blockers: crate::blockers::Blockers::default(),
         atomic_lock: parking_lot::RwLock::new(()),
-    })
+        total_commands: AtomicU64::new(0),
+        slowlog: SlowLog::new(),
+        clients: dashmap::DashMap::new(),
+        maxmemory: AtomicU64::new(maxmemory),
+        maxmemory_policy: AtomicU64::new(policy.discriminant()),
+        maxmemory_samples: AtomicU64::new(5),
+        inst_ops: AtomicU64::new(0),
+        ops_snap: AtomicU64::new(0),
+        ops_snap_time: AtomicU64::new(now_unix() * 1000),
+    });
+    // Default open user (Redis-compatible when nothing is configured).
+    app.users.insert(
+        "default".to_string(),
+        std::sync::Arc::new(crate::acl::AclUser::default_open()),
+    );
+    // Optional aclfile (fail-closed on parse errors).
+    if !app.cfg.aclfile.is_empty() {
+        match crate::acl::load_aclfile(&app.cfg.aclfile) {
+            Ok(users) => {
+                for (name, user) in users {
+                    app.users.insert(name, user);
+                }
+                tracing::info!("loaded ACL file");
+            }
+            Err(e) => {
+                tracing::error!("fatal: {e}");
+                panic!("invalid aclfile: {e}");
+            }
+        }
+    }
+    // `requirepass` wins over the aclfile for the default user (explicit
+    // operator intent beats file content).
+    if !app.cfg.requirepass.is_empty() {
+        let hash = crate::acl::sha256(app.cfg.requirepass.as_bytes());
+        if let Some(mut u) = app.users.get_mut("default") {
+            let mut next = (**u).clone();
+            next.nopass = false;
+            next.pass_hashes = vec![hash];
+            *u = std::sync::Arc::new(next);
+        }
+    };
+    app.db
+        .lfu_log_factor
+        .store(app.cfg.lfu_log_factor, Ordering::Relaxed);
+    app.db
+        .lfu_decay_minutes
+        .store(app.cfg.lfu_decay_time, Ordering::Relaxed);
+    app.slowlog
+        .max_len
+        .store(app.cfg.slowlog_max_len, Ordering::Relaxed);
+    app.slowlog.slower_than.store(
+        if app.cfg.slowlog_log_slower_than < 0 {
+            u64::MAX
+        } else {
+            app.cfg.slowlog_log_slower_than as u64
+        },
+        Ordering::Relaxed,
+    );
+    app.maxmemory_samples
+        .store(app.cfg.maxmemory_samples, Ordering::Relaxed);
+    app
 }
 
 impl App {
@@ -234,16 +499,29 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
         });
     }
 
-    // RDB save-points checker (Redis cron equivalent, 1s cadence).
+    // 1s cron: save-points, instantaneous ops snapshot, auto-rewrite check.
     {
         let app = app.clone();
         let points = app.cfg.save_points();
-        if !points.is_empty() {
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-                loop {
-                    tick.tick().await;
-                    let now = now_unix();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let now = now_unix();
+                // Instantaneous ops/sec from the command counter delta.
+                let total = app.total_commands.load(Ordering::Relaxed);
+                let prev = app.ops_snap.load(Ordering::Relaxed);
+                let prev_t = app.ops_snap_time.load(Ordering::Relaxed);
+                let now_ms = now * 1000;
+                if now_ms > prev_t {
+                    app.inst_ops.store(
+                        (total.saturating_sub(prev)) * 1000 / (now_ms - prev_t).max(1),
+                        Ordering::Relaxed,
+                    );
+                    app.ops_snap.store(total, Ordering::Relaxed);
+                    app.ops_snap_time.store(now_ms, Ordering::Relaxed);
+                }
+                if !points.is_empty() {
                     let last = app.last_save.load(Ordering::Relaxed);
                     let dirty = app.dirty.load(Ordering::Relaxed);
                     if points
@@ -253,28 +531,28 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
                     {
                         tracing::info!("auto BGSAVE triggered by save points");
                     }
-                    // Auto AOF rewrite: file >= min-size and grown by percentage over base.
-                    if app.cfg.appendonly {
-                        let base = app.aof_base_size.load(Ordering::Relaxed);
-                        let min = app.cfg.auto_aof_rewrite_min_size;
-                        let pct = app.cfg.auto_aof_rewrite_percentage;
-                        if min > 0 {
-                            if let Ok(meta) = std::fs::metadata(app.cfg.aof_path()) {
-                                let cur = meta.len();
-                                let grown = if base == 0 {
-                                    cur >= min
-                                } else {
-                                    cur >= min && cur * 100 >= base * (100 + pct)
-                                };
-                                if grown && cur > base && app.start_bgrewrite() {
-                                    tracing::info!("auto BGREWRITEAOF triggered");
-                                }
+                }
+                // Auto AOF rewrite: file >= min-size and grown by percentage over base.
+                if app.cfg.appendonly {
+                    let base = app.aof_base_size.load(Ordering::Relaxed);
+                    let min = app.cfg.auto_aof_rewrite_min_size;
+                    let pct = app.cfg.auto_aof_rewrite_percentage;
+                    if min > 0 {
+                        if let Ok(meta) = std::fs::metadata(app.cfg.aof_path()) {
+                            let cur = meta.len();
+                            let grown = if base == 0 {
+                                cur >= min
+                            } else {
+                                cur >= min && cur * 100 >= base * (100 + pct)
+                            };
+                            if grown && cur > base && app.start_bgrewrite() {
+                                tracing::info!("auto BGREWRITEAOF triggered");
                             }
                         }
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     loop {
@@ -282,15 +560,124 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
         let app = app.clone();
         tokio::spawn(async move {
             tracing::debug!(%peer, "connection opened");
-            if let Err(e) = crate::connection::run(socket, app).await {
+            socket.set_nodelay(true).ok();
+            if let Some(msg) = protected_deny(&app, &peer) {
+                use tokio::io::AsyncWriteExt;
+                let mut socket = socket;
+                let _ = socket.write_all(msg.as_bytes()).await;
+                return;
+            }
+            let peer_str = peer.to_string();
+            if let Err(e) = crate::connection::run(socket, peer_str, app).await {
                 tracing::debug!(%peer, %e, "connection closed with error");
             }
         });
     }
 }
 
+/// Redis protected-mode: passwordless + non-loopback bind → refuse remote
+/// peers with DENIED (loopback always allowed). Returns the full error
+/// line to send, or None when the connection may proceed.
+pub fn protected_deny(app: &App, peer: &std::net::SocketAddr) -> Option<String> {
+    if !app.cfg.protected_mode || peer.ip().is_loopback() {
+        return None;
+    }
+    let open = match app.users.get("default") {
+        Some(u) => u.nopass && u.pass_hashes.is_empty(),
+        None => true,
+    };
+    if !open {
+        return None;
+    }
+    match app.cfg.bind.as_str() {
+        "127.0.0.1" | "::1" | "localhost" => None,
+        _ => Some(
+            "DENIED Redis is running in protected mode because protected mode is enabled and no password is set for the default user. \
+             In this mode connections are only accepted from the loopback interfaces. \
+             Connect via loopback, set a password with 'requirepass', or bind to 127.0.0.1.\r\n"
+                .into(),
+        ),
+    }
+}
+
 /// TCP accept loop: bind configured address, then serve.
 pub async fn serve(app: Arc<App>) -> std::io::Result<()> {
+    // Optional TLS listener (dedicated port, Redis model).
+    if app.cfg.tls_port != 0 {
+        let tls_listener = TcpListener::bind((app.cfg.bind.as_str(), app.cfg.tls_port)).await?;
+        tracing::info!(
+            "daikon TLS ready, listening on {}:{}",
+            app.cfg.bind,
+            app.cfg.tls_port
+        );
+        let app_tls = app.clone();
+        tokio::spawn(async move {
+            let _ = serve_tls_on(tls_listener, app_tls).await;
+        });
+    }
     let listener = TcpListener::bind((app.cfg.bind.as_str(), app.cfg.port)).await?;
     serve_on(listener, app).await
+}
+
+/// TLS accept loop on a pre-bound listener (tests bind port 0).
+pub async fn serve_tls_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<()> {
+    let acceptor = tls_acceptor(&app.cfg)?;
+    loop {
+        let Ok((socket, peer)) = listener.accept().await else {
+            break;
+        };
+        socket.set_nodelay(true).ok();
+        // Protected-mode applies pre-handshake (deny with a bare close; the
+        // client cannot parse plaintext before TLS is established).
+        if protected_deny(&app, &peer).is_some() {
+            tracing::debug!(%peer, "TLS connection denied by protected mode");
+            continue;
+        }
+        let acceptor = acceptor.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            tracing::debug!(%peer, "TLS connection opened");
+            match acceptor.accept(socket).await {
+                Ok(tls) => {
+                    let peer_str = peer.to_string();
+                    if let Err(e) = crate::connection::run(tls, peer_str, app).await {
+                        tracing::debug!(%peer, %e, "TLS connection closed with error");
+                    }
+                }
+                Err(e) => tracing::debug!(%peer, %e, "TLS handshake failed"),
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Build a rustls acceptor from PEM cert chain + private key files.
+fn tls_acceptor(cfg: &Config) -> std::io::Result<tokio_rustls::TlsAcceptor> {
+    use std::io::{BufReader, Error as IoError, ErrorKind};
+    // Ring provider (no cmake needed, unlike the default aws-lc-rs).
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let fail = |msg: &str| IoError::new(ErrorKind::InvalidInput, format!("TLS: {msg}"));
+    if cfg.tls_cert_file.is_empty() || cfg.tls_key_file.is_empty() {
+        return Err(fail("tls-port set without tls-cert-file/tls-key-file"));
+    }
+    let cert_file = std::fs::File::open(&cfg.tls_cert_file)
+        .map_err(|e| fail(&format!("open cert file: {e}")))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<rustls::pki_types::CertificateDer> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<_, _>>()
+        .map_err(|e| fail(&format!("parse cert file: {e}")))?;
+    if certs.is_empty() {
+        return Err(fail("no certificates in cert file"));
+    }
+    let key_file =
+        std::fs::File::open(&cfg.tls_key_file).map_err(|e| fail(&format!("open key file: {e}")))?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| fail(&format!("parse key file: {e}")))?
+        .ok_or_else(|| fail("no private key in key file"))?;
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| fail(&format!("TLS config: {e}")))?;
+    Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }

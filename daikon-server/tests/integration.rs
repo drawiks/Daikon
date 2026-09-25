@@ -29,6 +29,24 @@ async fn spawn_server_with_cfg(
         appendfsync: "everysec".into(),
         auto_aof_rewrite_min_size: 64 * 1024 * 1024,
         auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
     });
     tokio::spawn(daikon_server::app::serve_on(
         listener,
@@ -815,6 +833,24 @@ async fn persistence_save_restart() {
         appendfsync: "everysec".into(),
         auto_aof_rewrite_min_size: 64 * 1024 * 1024,
         auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
     };
     tokio::spawn(daikon_server::app::serve_on(
         listener,
@@ -893,8 +929,26 @@ async fn aof_journal_restart() {
         appendonly: true,
         appendfilename: "appendonly.aof".into(),
         appendfsync: "no".into(), // fast in tests; 100ms flush still applies
-        auto_aof_rewrite_min_size: 64 * 1024 * 1024,
+        auto_aof_rewrite_min_size: u64::MAX,
         auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
     };
 
     // Server 1: writes incl. TTL and a FAILED conditional write.
@@ -967,6 +1021,24 @@ async fn bgrewriteaof_compacts_and_keeps_serving() {
         appendfsync: "no".into(),
         auto_aof_rewrite_min_size: u64::MAX, // disable auto-rewrite in this test
         auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
     };
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port: u16 = listener.local_addr().unwrap().port();
@@ -1678,4 +1750,771 @@ async fn lua_scripting_roundtrip() {
     assert!(t0.elapsed() < std::time::Duration::from_secs(10));
     // Server still alive afterwards.
     assert_eq!(s(&c.cmd(&["PING"]).await), "PONG");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observability_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+    let mut c = Client::connect(port).await;
+
+    // SELECT: 0-15 accepted (shared DB), others rejected.
+    assert_eq!(s(&c.cmd(&["SELECT", "0"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["SELECT", "15"]).await), "OK");
+    assert!(s(&c.cmd(&["SELECT", "16"]).await).starts_with("ERR"));
+    assert_eq!(s(&c.cmd(&["SET", "k", "v"]).await), "OK");
+
+    // HELLO negotiates down to RESP2 with a map reply.
+    match c.cmd(&["HELLO", "3"]).await {
+        Frame::Map(pairs) => {
+            let get = |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == &Frame::Bulk(Bytes::copy_from_slice(k.as_bytes())))
+                    .map(|(_, v)| v.clone())
+            };
+            assert_eq!(get("proto"), Some(Frame::Integer(2)));
+            assert_eq!(
+                get("server"),
+                Some(Frame::Bulk(Bytes::from_static(b"daikon")))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(s(&c.cmd(&["HELLO", "99"]).await).contains("NOPROTO"));
+
+    // KEYS with glob.
+    assert_eq!(s(&c.cmd(&["SET", "user:1", "a"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["SET", "user:2", "b"]).await), "OK");
+    assert_eq!(s(&c.cmd(&["SET", "other", "c"]).await), "OK");
+    let mut keys: Vec<Vec<u8>> = arr(&c.cmd(&["KEYS", "user:*"]).await)
+        .into_iter()
+        .map(|o| o.unwrap())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec![b"user:1".to_vec(), b"user:2".to_vec()]);
+
+    // INFO contains the key sections.
+    let info = match c.cmd(&["INFO"]).await {
+        Frame::Bulk(b) => String::from_utf8_lossy(&b).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    for section in [
+        "# Server",
+        "# Clients",
+        "# Memory",
+        "# Persistence",
+        "# Stats",
+        "# Replication",
+        "# Keyspace",
+    ] {
+        assert!(info.contains(section), "missing {section}");
+    }
+    assert!(info.contains("used_bytes:"));
+    let info_mem = match c.cmd(&["INFO", "memory"]).await {
+        Frame::Bulk(b) => String::from_utf8_lossy(&b).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    assert!(info_mem.contains("# Memory"));
+    assert!(!info_mem.contains("# Server"));
+
+    // SLOWLOG: force-capture everything, then reset.
+    assert_eq!(
+        s(&c.cmd(&["CONFIG", "SET", "slowlog-log-slower-than", "0"])
+            .await),
+        "OK"
+    );
+    assert_eq!(s(&c.cmd(&["PING"]).await), "PONG");
+    let len = int(&c.cmd(&["SLOWLOG", "LEN"]).await);
+    assert!(len >= 1, "len={len}");
+    match c.cmd(&["SLOWLOG", "GET", "1"]).await {
+        Frame::Array(entries) => {
+            assert_eq!(entries.len(), 1);
+            match &entries[0] {
+                Frame::Array(e) => {
+                    assert_eq!(e.len(), 5); // id, ts, micros, argv, client
+                    assert!(matches!(&e[3], Frame::Array(_)));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s(&c.cmd(&["SLOWLOG", "RESET"]).await), "OK");
+    // Restore the threshold first: with threshold 0 even RESET itself is logged.
+    assert_eq!(
+        s(
+            &c.cmd(&["CONFIG", "SET", "slowlog-log-slower-than", "10000"])
+                .await
+        ),
+        "OK"
+    );
+    assert_eq!(s(&c.cmd(&["SLOWLOG", "RESET"]).await), "OK");
+    assert_eq!(int(&c.cmd(&["SLOWLOG", "LEN"]).await), 0);
+
+    // CLIENT commands.
+    let id = int(&c.cmd(&["CLIENT", "ID"]).await);
+    assert!(id > 0);
+    assert_eq!(s(&c.cmd(&["CLIENT", "SETNAME", "test-conn"]).await), "OK");
+    assert_eq!(
+        bulk(&c.cmd(&["CLIENT", "GETNAME"]).await),
+        Some(b"test-conn".to_vec())
+    );
+    assert_eq!(
+        s(&c.cmd(&["CLIENT", "SETINFO", "LIB-NAME", "test"]).await),
+        "OK"
+    );
+    let list = match c.cmd(&["CLIENT", "LIST"]).await {
+        Frame::Bulk(b) => String::from_utf8_lossy(&b).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    assert!(list.contains(&format!("id={id}")), "{list}");
+    assert!(list.contains("name=test-conn"), "{list}");
+    assert!(list.contains("cmd=client"), "{list}");
+
+    // CONFIG GET with glob + roundtrip SET.
+    let cfg = match c.cmd(&["CONFIG", "GET", "maxmemory*"]).await {
+        Frame::Array(items) => items,
+        other => panic!("{other:?}"),
+    };
+    assert!(!cfg.is_empty());
+    assert_eq!(
+        s(&c.cmd(&["CONFIG", "SET", "maxmemory-samples", "10"]).await),
+        "OK"
+    );
+    assert!(s(&c.cmd(&["CONFIG", "SET", "maxmemory-policy", "bogus"]).await).starts_with("ERR"));
+    assert!(s(&c.cmd(&["CONFIG", "SET", "bogus-param", "1"]).await).contains("unknown"));
+
+    // RESET clears subscriptions and transactions.
+    assert_eq!(
+        push_parts(&c.cmd(&["SUBSCRIBE", "ch"]).await)[0],
+        b"subscribe".to_vec()
+    );
+    assert_eq!(s(&c.cmd(&["RESET"]).await), "RESET");
+    // Back in normal mode: regular commands work, sub count is 0.
+    assert_eq!(s(&c.cmd(&["SET", "after", "reset"]).await), "OK");
+    let chans: Vec<Vec<u8>> = push_parts(&c.cmd(&["PUBSUB", "CHANNELS"]).await);
+    assert!(!chans.contains(&b"ch".to_vec()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eviction_policies() {
+    use tokio::net::TcpListener;
+
+    // Tiny memory budget so eviction triggers fast.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir.path().to_string_lossy().into_owned(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "2kb".into(),
+        maxmemory_policy: "allkeys-lru".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(cfg),
+    ));
+    let mut c = Client::connect(port).await;
+
+    // Fill past the budget with big values; eviction keeps size bounded.
+    for i in 0..30 {
+        let k = format!("k{i:02}");
+        let v = "x".repeat(200);
+        assert_eq!(s(&c.cmd(&["SET", &k, &v]).await), "OK");
+    }
+    let size: usize = {
+        let info = match c.cmd(&["INFO", "memory"]).await {
+            Frame::Bulk(b) => String::from_utf8_lossy(&b).into_owned(),
+            other => panic!("{other:?}"),
+        };
+        info.lines()
+            .find(|l| l.starts_with("used_bytes:"))
+            .and_then(|l| l["used_bytes:".len()..].parse().ok())
+            .unwrap()
+    };
+    assert!(size < 20_000, "used={size}"); // evicted, not 30 x ~330B
+    assert!(int(&c.cmd(&["DBSIZE"]).await) < 30);
+
+    // Reads still work under pressure.
+    assert_eq!(s(&c.cmd(&["PING"]).await), "PONG");
+
+    // noeviction errors instead.
+    assert_eq!(
+        s(&c.cmd(&["CONFIG", "SET", "maxmemory-policy", "noeviction"])
+            .await),
+        "OK"
+    );
+    let mut oom = false;
+    for i in 30..60 {
+        let k = format!("n{i:02}");
+        let v = "y".repeat(200);
+        if s(&c.cmd(&["SET", &k, &v]).await).starts_with("ERR:") {
+            oom = true;
+            break;
+        }
+    }
+    assert!(oom, "expected OOM under noeviction");
+    // DEL still allowed under OOM.
+    assert!(int(&c.cmd(&["DEL", "n30"]).await) >= 0);
+}
+
+/// TLS roundtrip with a self-signed test certificate (rcgen).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_roundtrip() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Self-signed cert for 127.0.0.1.
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::NoCa;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("cert.pem"), cert.pem()).unwrap();
+    std::fs::write(dir.path().join("key.pem"), key.serialize_pem()).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    let cfg = daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir.path().to_string_lossy().into_owned(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0, // unused: pre-bound listener below
+        tls_cert_file: dir.path().join("cert.pem").to_string_lossy().into_owned(),
+        tls_key_file: dir.path().join("key.pem").to_string_lossy().into_owned(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    tokio::spawn(daikon_server::app::serve_tls_on(
+        listener,
+        daikon_server::app::build_app(cfg),
+    ));
+    // Give the listener a moment (serve_tls_on validates certs first).
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // TLS client that trusts anything (test only).
+    #[derive(Debug)]
+    struct NoVerify;
+    impl rustls::client::danger::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![
+                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+                rustls::SignatureScheme::ED25519,
+                rustls::SignatureScheme::RSA_PKCS1_SHA256,
+                rustls::SignatureScheme::RSA_PSS_SHA256,
+            ]
+        }
+    }
+    let provider = rustls::crypto::ring::default_provider();
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    client_cfg
+        .dangerous()
+        .set_certificate_verifier(std::sync::Arc::new(NoVerify));
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_cfg));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+    // Plain RESP over the encrypted channel.
+    tls.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+    let mut parser = Parser::new();
+    let reply = loop {
+        if let Some(f) = parser.next_frame().unwrap() {
+            break f;
+        }
+        let n = tls.read_buf(parser.buffer_mut()).await.unwrap();
+        assert!(n > 0);
+    };
+    assert_eq!(reply, Frame::Simple("PONG".into()));
+
+    tls.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        if let Some(f) = parser.next_frame().unwrap() {
+            got.push(f);
+            continue;
+        }
+        let n = tls.read_buf(parser.buffer_mut()).await.unwrap();
+        assert!(n > 0);
+    }
+    assert_eq!(got[0], Frame::Simple("OK".into()));
+    assert_eq!(got[1], Frame::Bulk(Bytes::from_static(b"v")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acl_auth_flow() {
+    let (port, _dir) = spawn_server_with_cfg(|mut cfg| {
+        cfg.requirepass = "secret".into();
+        cfg
+    })
+    .await;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (r, w) = stream.into_split();
+    let mut conn = (r, w);
+
+    // Everything except the handshake requires AUTH.
+    assert_eq!(
+        s(&exec(&mut conn, &["PING"]).await),
+        "ERR: NOAUTH Authentication required."
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["AUTH", "nope"]).await),
+        "ERR: WRONGPASS invalid username-password pair or user is disabled."
+    );
+    assert_eq!(s(&exec(&mut conn, &["AUTH", "secret"]).await), "OK");
+    assert_eq!(s(&exec(&mut conn, &["PING"]).await), "PONG");
+    assert_eq!(
+        bulk(&exec(&mut conn, &["ACL", "WHOAMI"]).await),
+        Some(b"default".to_vec())
+    );
+    assert_eq!(s(&exec(&mut conn, &["SET", "k", "v"]).await), "OK");
+
+    // Locked-down user: GET allowed, SET denied.
+    assert_eq!(
+        s(&exec(
+            &mut conn,
+            &[
+                "ACL",
+                "SETUSER",
+                "alice",
+                "on",
+                ">wonderland",
+                "-@all",
+                "+GET"
+            ]
+        )
+        .await),
+        "OK"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["AUTH", "alice", "wonderland"]).await),
+        "OK"
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["ACL", "WHOAMI"]).await),
+        Some(b"alice".to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["GET", "k"]).await),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["SET", "k", "x"]).await),
+        "ERR: NOPERM User alice has no permissions to run the 'set' command"
+    );
+
+    // RESET drops back to the (password-protected) default user.
+    assert_eq!(s(&exec(&mut conn, &["RESET"]).await), "RESET");
+    assert_eq!(
+        s(&exec(&mut conn, &["PING"]).await),
+        "ERR: NOAUTH Authentication required."
+    );
+
+    // HELLO ... AUTH authenticates inline.
+    match exec(&mut conn, &["HELLO", "3", "AUTH", "alice", "wonderland"]).await {
+        Frame::Map(_) => {}
+        other => panic!("unexpected HELLO reply {other:?}"),
+    }
+    assert_eq!(
+        bulk(&exec(&mut conn, &["GET", "k"]).await),
+        Some(b"v".to_vec())
+    );
+
+    // Clearing requirepass opens the server (new connection needs no AUTH).
+    assert_eq!(s(&exec(&mut conn, &["AUTH", "secret"]).await), "OK");
+    assert_eq!(
+        s(&exec(&mut conn, &["CONFIG", "SET", "requirepass", ""]).await),
+        "OK"
+    );
+    let stream2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (r2, w2) = stream2.into_split();
+    let mut conn2 = (r2, w2);
+    assert_eq!(s(&exec(&mut conn2, &["PING"]).await), "PONG");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acl_aclfile_and_aof_survive_restart() {
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("users.acl"), "user bob on >bobpass +@all\n").unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let acl_path = dir.path().join("users.acl").to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: true,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "no".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: acl_path.clone(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+
+    // Server 1: aclfile user works; runtime SETUSER is journaled to AOF.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (r, w) = stream.into_split();
+    let mut conn = (r, w);
+    assert_eq!(s(&exec(&mut conn, &["AUTH", "bob", "bobpass"]).await), "OK");
+    assert_eq!(
+        s(&exec(
+            &mut conn,
+            &["ACL", "SETUSER", "carol", "on", ">carolpass", "+@all"]
+        )
+        .await),
+        "OK"
+    );
+    drop(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
+    let aof = std::fs::read(dir.path().join("appendonly.aof")).unwrap();
+    assert!(aof.windows(7).any(|w| w == b"SETUSER"));
+
+    // Server 2 replays: aclfile user AND journaled user both authenticate.
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let stream2 = tokio::net::TcpStream::connect(("127.0.0.1", port2))
+        .await
+        .unwrap();
+    let (r2, w2) = stream2.into_split();
+    let mut conn2 = (r2, w2);
+    assert_eq!(
+        s(&exec(&mut conn2, &["AUTH", "carol", "carolpass"]).await),
+        "OK"
+    );
+    assert_eq!(
+        s(&exec(&mut conn2, &["AUTH", "bob", "bobpass"]).await),
+        "OK"
+    );
+}
+
+#[test]
+fn protected_mode_guard() {
+    use std::net::SocketAddr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mkcfg = |bind: &str, pass: &str| daikon_server::config::Config {
+        bind: bind.into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir.path().to_string_lossy().into_owned(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: pass.into(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    let remote: SocketAddr = "192.168.1.50:6379".parse().unwrap();
+    let lo: SocketAddr = "127.0.0.1:6379".parse().unwrap();
+
+    // Open + wildcard bind: loopback passes, remote denied.
+    let open = daikon_server::app::build_app(mkcfg("0.0.0.0", ""));
+    assert!(daikon_server::app::protected_deny(&open, &lo).is_none());
+    let msg = daikon_server::app::protected_deny(&open, &remote).expect("remote denied");
+    assert!(msg.starts_with("DENIED"));
+    // Password set: remote allowed. Loopback-only bind: nothing to deny.
+    let authed = daikon_server::app::build_app(mkcfg("0.0.0.0", "secret"));
+    assert!(daikon_server::app::protected_deny(&authed, &remote).is_none());
+    let local = daikon_server::app::build_app(mkcfg("127.0.0.1", ""));
+    assert!(daikon_server::app::protected_deny(&local, &remote).is_none());
+}
+
+fn cluster_cfg(
+    dir: &std::path::Path,
+    port: u16,
+    slots: &str,
+    peers: &str,
+) -> daikon_server::config::Config {
+    daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port,
+        log_level: "error".into(),
+        dir: dir.to_string_lossy().into_owned(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: true,
+        cluster_node_id: "0123456789abcdef0123456789abcdef01234567".into(),
+        cluster_announce_ip: "127.0.0.1".into(),
+        cluster_slots: slots.into(),
+        cluster_peers: peers.into(),
+    }
+}
+
+async fn connect_to(
+    port: u16,
+) -> (
+    tokio::net::tcp::OwnedReadHalf,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    stream.into_split()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_disabled_errors() {
+    let (port, _dir) = spawn_server().await;
+    let mut conn = connect_to(port).await;
+    assert_eq!(
+        s(&exec(&mut conn, &["CLUSTER", "INFO"]).await),
+        "ERR: ERR This instance has cluster support disabled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_single_node() {
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(cluster_cfg(dir.path(), port, "0-16383", "")),
+    ));
+    let mut conn = connect_to(port).await;
+
+    let info = bulk(&exec(&mut conn, &["CLUSTER", "INFO"]).await).unwrap();
+    let info = String::from_utf8(info).unwrap();
+    assert!(info.contains("cluster_state:ok"), "{info}");
+    assert!(info.contains("cluster_slots_assigned:16384"), "{info}");
+
+    let nodes = bulk(&exec(&mut conn, &["CLUSTER", "NODES"]).await).unwrap();
+    let nodes = String::from_utf8(nodes).unwrap();
+    assert!(
+        nodes.contains("0123456789abcdef0123456789abcdef01234567"),
+        "{nodes}"
+    );
+    assert!(nodes.contains("myself,master"), "{nodes}");
+    assert!(nodes.contains("0-16383"), "{nodes}");
+
+    match exec(&mut conn, &["CLUSTER", "SLOTS"]).await {
+        Frame::Array(ranges) => {
+            assert_eq!(ranges.len(), 1);
+            match &ranges[0] {
+                Frame::Array(r) => {
+                    assert_eq!(r[0], Frame::Integer(0));
+                    assert_eq!(r[1], Frame::Integer(16383));
+                }
+                other => panic!("unexpected SLOTS entry {other:?}"),
+            }
+        }
+        other => panic!("unexpected SLOTS reply {other:?}"),
+    }
+
+    // All slots owned: plain ops work, cross-slot multis fail, SELECT 1 fails.
+    assert_eq!(s(&exec(&mut conn, &["SET", "foo", "v"]).await), "OK");
+    assert_eq!(
+        s(&exec(&mut conn, &["DEL", "foo", "bar"]).await),
+        "ERR: CROSSSLOT Keys in request don't hash to the same slot"
+    );
+    assert_eq!(int(&exec(&mut conn, &["DEL", "{u}a", "{u}b"]).await), 0);
+    assert_eq!(
+        s(&exec(&mut conn, &["SELECT", "1"]).await),
+        "ERR: ERR SELECT is not allowed in cluster mode"
+    );
+    assert_eq!(s(&exec(&mut conn, &["SELECT", "0"]).await), "OK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_moved_two_nodes() {
+    use tokio::net::TcpListener;
+
+    // foo -> 12182 (upper half), bar -> 5061 (lower half).
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let la = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let lb = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let pa: u16 = la.local_addr().unwrap().port();
+    let pb: u16 = lb.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        la,
+        daikon_server::app::build_app(cluster_cfg(
+            dir_a.path(),
+            pa,
+            "0-8191",
+            &format!("8192-16383=127.0.0.1:{pb}"),
+        )),
+    ));
+    tokio::spawn(daikon_server::app::serve_on(
+        lb,
+        daikon_server::app::build_app(cluster_cfg(
+            dir_b.path(),
+            pb,
+            "8192-16383",
+            &format!("0-8191=127.0.0.1:{pa}"),
+        )),
+    ));
+    let mut a = connect_to(pa).await;
+    let mut b = connect_to(pb).await;
+
+    assert_eq!(s(&exec(&mut a, &["SET", "bar", "v"]).await), "OK");
+    assert_eq!(
+        s(&exec(&mut a, &["SET", "foo", "v"]).await),
+        format!("ERR: MOVED 12182 127.0.0.1:{pb}")
+    );
+    assert_eq!(s(&exec(&mut b, &["SET", "foo", "v"]).await), "OK");
+    assert_eq!(
+        s(&exec(&mut b, &["GET", "bar"]).await),
+        format!("ERR: MOVED 5061 127.0.0.1:{pa}")
+    );
+    // Blocking path goes through the same gate.
+    assert_eq!(
+        s(&exec(&mut a, &["BLPOP", "foo", "0"]).await),
+        format!("ERR: MOVED 12182 127.0.0.1:{pb}")
+    );
 }

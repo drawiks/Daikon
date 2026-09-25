@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::cluster::cluster_cmd;
 use crate::session::ConnState;
 use bytes::Bytes;
 use daikon_core::{DbError, SetOpts, Value};
@@ -44,7 +45,31 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         );
     }
 
-    // Transaction control (never queued, never journaled).
+    // Auth gate: when the default user has a password, everything except the
+    // handshake commands requires prior AUTH (matches Redis NOAUTH behavior).
+    {
+        let need_auth = match app.users.get("default") {
+            Some(u) => !u.nopass && !u.pass_hashes.is_empty(),
+            None => false,
+        };
+        let authed = state.user.is_some();
+        if need_auth
+            && !authed
+            && !matches!(
+                name.as_slice(),
+                b"AUTH" | b"HELLO" | b"QUIT" | b"RESET" | b"CLIENT"
+            )
+        {
+            return (
+                vec![Frame::Error("NOAUTH Authentication required.".into())],
+                vec![],
+            );
+        }
+    }
+
+    // Transaction control (never queued, never journaled). AUTH/ACL go
+    // through the table below so arity, MULTI queueing, subscribed-mode
+    // rejection, and AOF translation all apply uniformly.
     match name.as_slice() {
         b"MULTI" => return multi(state, &args[1..]),
         b"EXEC" => return exec_txn(app, state),
@@ -52,6 +77,33 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         b"WATCH" => return watch(app, state, &args[1..]),
         b"UNWATCH" => return unwatch(state),
         _ => {}
+    }
+
+    // Permission check (AUTH/ACL/HELLO/QUIT/RESET/CLIENT bypass by design).
+    if !matches!(
+        name.as_slice(),
+        b"AUTH" | b"ACL" | b"HELLO" | b"QUIT" | b"RESET" | b"CLIENT"
+    ) {
+        let user = match state.user.clone() {
+            Some(u) => u,
+            None => match app.users.get("default") {
+                Some(u) => u.clone(),
+                None => std::sync::Arc::new(crate::acl::AclUser::default_open()),
+            },
+        };
+        if !user.may_run(&name) {
+            let who = match state.user.as_ref() {
+                Some(u) => u.name.clone(),
+                None => "default".to_string(),
+            };
+            return (
+                vec![Frame::Error(format!(
+                    "NOPERM User {who} has no permissions to run the '{}' command",
+                    String::from_utf8_lossy(&cmd).to_lowercase()
+                ))],
+                vec![],
+            );
+        }
     }
 
     // Table lookup: unknown commands fail fast and poison an open MULTI.
@@ -77,6 +129,16 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
     }
 
     // Queue everything else while MULTI is active.
+    if let Some(cl) = app.cluster.as_ref() {
+        // Cluster slot gate before queueing (MOVED/CROSSSLOT fire at queue
+        // time, like Redis).
+        if let Some(err) = crate::cluster::gate(cl, &name, &args[1..]) {
+            if state.in_multi() {
+                state.txn_dirty = true;
+            }
+            return (vec![err], vec![]);
+        }
+    }
     if state.in_multi() {
         state.txn_queue.as_mut().unwrap().push(args);
         return (vec![Frame::Simple("QUEUED".into())], vec![]);
@@ -126,7 +188,71 @@ pub(crate) fn dispatch_frame(
             vec![],
         );
     }
+    // Memory enforcement before mutating (DEL/FLUSH free memory: exempt).
+    // Evicted keys are journaled as DEL so AOF stays exact.
+    let mut evict_logs = Vec::new();
+    if daikon_persistence::is_mutating(&upper)
+        && !matches!(upper.as_slice(), b"DEL" | b"FLUSHDB" | b"FLUSHALL")
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let max = app.maxmemory.load(Relaxed);
+        if max > 0 {
+            let policy =
+                daikon_core::EvictionPolicy::from_discriminant(app.maxmemory_policy.load(Relaxed));
+            let samples = app.maxmemory_samples.load(Relaxed).max(1) as usize;
+            while app.db.used() > max {
+                match app.db.evict_one(policy, samples) {
+                    Some(k) => {
+                        let frame = Frame::Array(vec![
+                            Frame::Bulk(Bytes::from_static(b"DEL")),
+                            Frame::Bulk(k),
+                        ]);
+                        let mut out = bytes::BytesMut::new();
+                        daikon_protocol::encode(&frame, &mut out);
+                        evict_logs.push(out.freeze());
+                    }
+                    None => break,
+                }
+            }
+            if app.db.used() > max {
+                return (
+                    vec![Frame::Error(
+                        "OOM command not allowed when used memory > 'maxmemory'".into(),
+                    )],
+                    vec![],
+                );
+            }
+        }
+    }
+    let t0 = std::time::Instant::now();
     let (replies, mut logs) = (def.run)(app, state, rest);
+    let micros = t0.elapsed().as_micros() as u64;
+    // Stats + slowlog for every executed command (incl. EXEC/Lua inner calls).
+    app.total_commands
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if micros
+        >= app
+            .slowlog
+            .slower_than
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let peer = state.peer.clone();
+        let cname = state
+            .client
+            .as_ref()
+            .map(|c| c.name.lock().clone())
+            .unwrap_or_default();
+        app.slowlog
+            .push(micros, crate::app::now_unix(), &args, &peer, &cname);
+    }
+    if let Some(c) = state.client.as_ref() {
+        if let Frame::Bulk(cmd) = &args[0] {
+            *c.last_cmd.lock() = String::from_utf8_lossy(cmd).to_lowercase();
+        }
+        c.idle_since
+            .store(crate::app::now_unix(), std::sync::atomic::Ordering::Relaxed);
+    }
+    logs.extend(evict_logs);
     // AOF journal: handler-provided chunks (EVAL effects) plus the standard
     // translation for mutating commands.
     if let Some(r) = replies.first() {
@@ -179,6 +305,18 @@ macro_rules! h {
     (state $f:ident, $($flag:expr),+) => {
         (|app: &Arc<App>, st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
             (vec![$f(app, st, a, $($flag),+)], vec![])
+        }) as Handler
+    };
+    // Stateful handlers returning a single Frame.
+    (state1 $f:ident) => {
+        (|app: &Arc<App>, st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+            (vec![$f(app, st, a)], vec![])
+        }) as Handler
+    };
+    // Stateful handlers returning replies + journal directly.
+    (logstate $f:ident) => {
+        (|app: &Arc<App>, st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
+            $f(app, st, a)
         }) as Handler
     };
     // Handlers that produce journal chunks themselves (EVAL family).
@@ -327,7 +465,18 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("PUNSUBSCRIBE", 0, None, h!(state punsubscribe_cmd));
         def("PUBLISH", 2, Some(2), h!(publish));
         def("PUBSUB", 1, None, h!(pubsub_cmd));
+        def("INFO", 0, Some(1), h!(info));
+        def("SLOWLOG", 1, None, h!(slowlog));
+        def("CLIENT", 1, None, h!(state client_cmd));
+        def("CONFIG", 2, Some(3), h!(config_cmd));
+        def("SELECT", 1, Some(1), h!(state1 select_cmd));
+        def("RESET", 0, Some(0), h!(state1 reset_cmd));
+        def("HELLO", 0, Some(5), h!(state1 hello));
+        def("KEYS", 1, Some(1), h!(keys_cmd));
         def("SCRIPT", 1, None, h!(script_cmd));
+        def("AUTH", 1, None, h!(logstate auth_cmd));
+        def("ACL", 1, None, h!(logstate acl_cmd));
+        def("CLUSTER", 1, None, h!(cluster_cmd));
         def("EVAL", 2, None, h!(log eval_cmd));
         def("EVALSHA", 2, None, h!(log evalsha_cmd));
         def(
@@ -361,8 +510,6 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
                 (vec![Frame::Array(vec![])], vec![])
             }) as Handler;
         def("COMMAND", 0, None, stub);
-        def("CONFIG", 0, None, stub);
-        def("CLIENT", 0, None, stub);
         m
     });
 
@@ -2629,5 +2776,862 @@ fn script_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
             Frame::Simple("OK".into())
         }
         _ => Frame::Error("ERR unknown subcommand, try SCRIPT HELP".into()),
+    }
+}
+
+// ---------- Observability & connection (5a) ----------
+
+fn info(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let section = args
+        .first()
+        .and_then(arg_bulk)
+        .map(|b| String::from_utf8_lossy(&b).to_lowercase())
+        .unwrap_or_default();
+    let want = |name: &str| section.is_empty() || section == "all" || section == name;
+    let mut out = String::new();
+    if want("server") {
+        out.push_str(&format!(
+            "# Server\r\nredis_version:8.1.0-daikon\r\nredis_mode:standalone\r\nos:Linux\r\narch_bits:64\r\nprocess_id:{}\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\n",
+            std::process::id(),
+            crate::app::uptime_secs(),
+            crate::app::uptime_secs() / 86400,
+        ));
+    }
+    if want("clients") {
+        out.push_str(&format!(
+            "# Clients\r\nconnected_clients:{}\r\n",
+            app.clients.len(),
+        ));
+    }
+    if want("memory") {
+        out.push_str(&format!(
+            "# Memory\r\nused_bytes:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\n",
+            app.db.used(),
+            app.maxmemory.load(std::sync::atomic::Ordering::Relaxed),
+            daikon_core::EvictionPolicy::from_discriminant(
+                app.maxmemory_policy
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            )
+            .as_str(),
+        ));
+    }
+    if want("persistence") {
+        out.push_str(&format!(
+            "# Persistence\r\nrdb_changes_since_last_save:{}\r\nrdb_last_save_time:{}\r\naof_enabled:{}\r\n",
+            app.dirty.load(std::sync::atomic::Ordering::Relaxed),
+            app.last_save.load(std::sync::atomic::Ordering::Relaxed),
+            if app.cfg.appendonly { 1 } else { 0 },
+        ));
+    }
+    if want("stats") {
+        out.push_str(&format!(
+            "# Stats\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\n",
+            app.total_commands
+                .load(std::sync::atomic::Ordering::Relaxed),
+            app.inst_ops.load(std::sync::atomic::Ordering::Relaxed),
+        ));
+    }
+    if want("replication") {
+        out.push_str("# Replication\r\nrole:master\r\nconnected_slaves:0\r\n");
+    }
+    if want("keyspace") {
+        out.push_str(&format!(
+            "# Keyspace\r\ndb0:keys={},expires={}\r\n",
+            app.db.dbsize(),
+            app.db.expires(),
+        ));
+    }
+    Frame::Bulk(Bytes::from(out.into_bytes()))
+}
+
+fn slowlog(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'slowlog' command".into());
+    };
+    match sub.to_ascii_uppercase().as_slice() {
+        b"GET" => {
+            let n = args
+                .get(1)
+                .and_then(arg_bulk)
+                .and_then(|b| parse_i64(&b))
+                .unwrap_or(128)
+                .max(0) as usize;
+            Frame::Array(
+                app.slowlog
+                    .get(n)
+                    .into_iter()
+                    .map(|e| {
+                        Frame::Array(vec![
+                            Frame::Integer(e.id as i64),
+                            Frame::Integer(e.timestamp as i64),
+                            Frame::Integer(e.micros as i64),
+                            Frame::Array(e.args.into_iter().map(Frame::Bulk).collect()),
+                            Frame::Array(vec![
+                                Frame::Bulk(Bytes::copy_from_slice(e.peer.as_bytes())),
+                                Frame::Bulk(Bytes::copy_from_slice(e.client_name.as_bytes())),
+                            ]),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
+        b"LEN" => Frame::Integer(app.slowlog.len() as i64),
+        b"RESET" => {
+            app.slowlog.reset();
+            Frame::Simple("OK".into())
+        }
+        _ => Frame::Error("ERR unknown subcommand. Try SLOWLOG HELP.".into()),
+    }
+}
+
+fn client_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Vec<Frame> {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return vec![Frame::Error(
+            "ERR wrong number of arguments for 'client' command".into(),
+        )];
+    };
+    match sub.to_ascii_uppercase().as_slice() {
+        b"ID" => {
+            if !args[1..].is_empty() {
+                return vec![Frame::Error(
+                    "ERR wrong number of arguments for 'client|id' command".into(),
+                )];
+            }
+            vec![Frame::Integer(state.id as i64)]
+        }
+        b"SETNAME" => {
+            let Some(name) = args.get(1).and_then(arg_bulk) else {
+                return vec![Frame::Error(
+                    "ERR wrong number of arguments for 'client|setname' command".into(),
+                )];
+            };
+            if let Some(c) = state.client.as_ref() {
+                *c.name.lock() = String::from_utf8_lossy(&name).into_owned();
+            }
+            vec![Frame::Simple("OK".into())]
+        }
+        b"GETNAME" => {
+            if !args[1..].is_empty() {
+                return vec![Frame::Error(
+                    "ERR wrong number of arguments for 'client|getname' command".into(),
+                )];
+            }
+            match state.client.as_ref() {
+                Some(c) => {
+                    let n = c.name.lock().clone();
+                    if n.is_empty() {
+                        vec![Frame::Null]
+                    } else {
+                        vec![Frame::Bulk(Bytes::from(n.into_bytes()))]
+                    }
+                }
+                None => vec![Frame::Null],
+            }
+        }
+        b"SETINFO" => {
+            // Library identification (redis-py etc.): accept, ignore details.
+            if args.len() != 3 {
+                return vec![Frame::Error(
+                    "ERR wrong number of arguments for 'client|setinfo' command".into(),
+                )];
+            }
+            vec![Frame::Simple("OK".into())]
+        }
+        b"LIST" => {
+            if !args[1..].is_empty() {
+                return vec![Frame::Error(
+                    "ERR wrong number of arguments for 'client|list' command".into(),
+                )];
+            }
+            let now = crate::app::now_unix();
+            let mut lines: Vec<(u64, String)> = app
+                .clients
+                .iter()
+                .map(|e| {
+                    let c = e.value();
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let age = now.saturating_sub(c.connected_at);
+                    let idle = now.saturating_sub(c.idle_since.load(Relaxed));
+                    let sub = c.subs.load(Relaxed);
+                    let psub = c.psubs.load(Relaxed);
+                    let multi = c.multi.load(Relaxed);
+                    let mut flags = String::from("N");
+                    if sub + psub > 0 {
+                        flags.push('S');
+                    }
+                    if multi >= 0 {
+                        flags.push('M');
+                    }
+                    (
+                        c.id,
+                        format!(
+                            "id={} addr={} name={} age={} idle={} flags={} db={} sub={} psub={} multi={} qbuf=0 cmd={}",
+                            c.id,
+                            c.addr,
+                            c.name.lock(),
+                            age,
+                            idle,
+                            flags,
+                            0,
+                            sub,
+                            psub,
+                            multi,
+                            c.last_cmd(),
+                        ),
+                    )
+                })
+                .collect();
+            lines.sort_by_key(|(id, _)| *id);
+            let body = lines.into_iter().map(|(_, l)| l + "\n").collect::<String>();
+            vec![Frame::Bulk(Bytes::from(body.into_bytes()))]
+        }
+        _ => vec![Frame::Error(
+            "ERR unknown subcommand. Try CLIENT HELP.".into(),
+        )],
+    }
+}
+
+fn config_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'config' command".into());
+    };
+    match sub.to_ascii_uppercase().as_slice() {
+        b"GET" => {
+            let Some(pat) = args.get(1).and_then(arg_bulk) else {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'config|get' command".into(),
+                );
+            };
+            if args.len() != 2 {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'config|get' command".into(),
+                );
+            }
+            let all = config_all(app);
+            let mut out = Vec::new();
+            for (k, v) in &all {
+                if crate::pubsub::glob_match(&pat, k.as_bytes()) {
+                    out.push(Frame::Bulk(Bytes::from(k.clone().into_bytes())));
+                    out.push(Frame::Bulk(Bytes::from(v.clone().into_bytes())));
+                }
+            }
+            Frame::Array(out)
+        }
+        b"SET" => {
+            if args.len() != 3 {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'config|set' command".into(),
+                );
+            }
+            let (Some(k), Some(v)) = (arg_bulk(&args[1]), arg_bulk(&args[2])) else {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'config|set' command".into(),
+                );
+            };
+            match config_set(app, &k, &v) {
+                Ok(()) => Frame::Simple("OK".into()),
+                Err(e) => Frame::Error(e),
+            }
+        }
+        _ => Frame::Error("ERR unknown subcommand. Try CONFIG HELP.".into()),
+    }
+}
+
+fn config_all(app: &Arc<App>) -> Vec<(String, String)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    vec![
+        ("bind".into(), app.cfg.bind.clone()),
+        ("port".into(), app.cfg.port.to_string()),
+        ("loglevel".into(), app.cfg.log_level.clone()),
+        ("dir".into(), app.cfg.dir.clone()),
+        ("dbfilename".into(), app.cfg.dbfilename.clone()),
+        ("save".into(), app.cfg.save.clone()),
+        (
+            "appendonly".into(),
+            if app.cfg.appendonly {
+                "yes".into()
+            } else {
+                "no".into()
+            },
+        ),
+        ("appendfilename".into(), app.cfg.appendfilename.clone()),
+        ("appendfsync".into(), app.cfg.appendfsync.clone()),
+        ("maxmemory".into(), app.maxmemory.load(Relaxed).to_string()),
+        (
+            "maxmemory-policy".into(),
+            daikon_core::EvictionPolicy::from_discriminant(app.maxmemory_policy.load(Relaxed))
+                .as_str()
+                .into(),
+        ),
+        (
+            "maxmemory-samples".into(),
+            app.maxmemory_samples.load(Relaxed).to_string(),
+        ),
+        ("slowlog-log-slower-than".into(), {
+            let t = app.slowlog.slower_than.load(Relaxed);
+            if t == u64::MAX {
+                "-1".into()
+            } else {
+                t.to_string()
+            }
+        }),
+        (
+            "slowlog-max-len".into(),
+            app.slowlog.max_len.load(Relaxed).to_string(),
+        ),
+        (
+            "lfu-log-factor".into(),
+            app.db.lfu_log_factor.load(Relaxed).to_string(),
+        ),
+        (
+            "lfu-decay-time".into(),
+            app.db.lfu_decay_minutes.load(Relaxed).to_string(),
+        ),
+        (
+            "requirepass".into(),
+            match app.users.get("default") {
+                Some(u) if !u.nopass && !u.pass_hashes.is_empty() => {
+                    // Redis-compatible: password readable via CONFIG (needs
+                    // CONFIG permission, which locked-down users lack). The
+                    // hash is not reversible; report that auth is set.
+                    "<set>".into()
+                }
+                _ => "".into(),
+            },
+        ),
+    ]
+}
+
+fn config_set(app: &Arc<App>, key: &Bytes, val: &Bytes) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v = String::from_utf8_lossy(val);
+    match key.to_ascii_uppercase().as_slice() {
+        b"MAXMEMORY" => {
+            let n = crate::config::parse_mem_size(&v)
+                .ok_or_else(|| "ERR value is not an integer or out of range".to_string())?;
+            app.maxmemory.store(n, Relaxed);
+            Ok(())
+        }
+        b"MAXMEMORY-POLICY" => {
+            let p = daikon_core::EvictionPolicy::parse(&v).ok_or_else(|| {
+                "ERR Invalid argument for CONFIG SET 'maxmemory-policy'".to_string()
+            })?;
+            app.maxmemory_policy.store(p.discriminant(), Relaxed);
+            Ok(())
+        }
+        b"MAXMEMORY-SAMPLES" => {
+            let n: u64 = v
+                .trim()
+                .parse()
+                .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
+            app.maxmemory_samples.store(n.max(1), Relaxed);
+            Ok(())
+        }
+        b"SLOWLOG-LOG-SLOWER-THAN" => {
+            let n: i64 = v
+                .trim()
+                .parse()
+                .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
+            app.slowlog
+                .slower_than
+                .store(if n < 0 { u64::MAX } else { n as u64 }, Relaxed);
+            Ok(())
+        }
+        b"SLOWLOG-MAX-LEN" => {
+            let n: u64 = v
+                .trim()
+                .parse()
+                .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
+            app.slowlog.max_len.store(n, Relaxed);
+            Ok(())
+        }
+        b"LFU-LOG-FACTOR" => {
+            let n: u8 = v
+                .trim()
+                .parse()
+                .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
+            app.db.lfu_log_factor.store(n, Relaxed);
+            Ok(())
+        }
+        b"LFU-DECAY-TIME" => {
+            let n: u16 = v
+                .trim()
+                .parse()
+                .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
+            app.db.lfu_decay_minutes.store(n, Relaxed);
+            Ok(())
+        }
+        b"APPENDFSYNC" => {
+            let p = daikon_persistence::FsyncPolicy::parse(&v)
+                .ok_or_else(|| "ERR Invalid argument for CONFIG SET 'appendfsync'".to_string())?;
+            match app.aof.lock().unwrap().as_ref() {
+                Some(aof) => {
+                    aof.set_policy(p);
+                    Ok(())
+                }
+                None => Err("ERR appendonly is not enabled".to_string()),
+            }
+        }
+        b"REQUIREPASS" => {
+            // Live-update the default-user password (empty clears it).
+            match app.users.get_mut("default") {
+                Some(mut u) => {
+                    let mut next = (**u).clone();
+                    if v.is_empty() {
+                        next.nopass = true;
+                        next.pass_hashes.clear();
+                    } else {
+                        next.nopass = false;
+                        next.pass_hashes = vec![crate::acl::sha256(v.as_bytes())];
+                    }
+                    *u = std::sync::Arc::new(next);
+                    Ok(())
+                }
+                None => Err("ERR default user is missing".to_string()),
+            }
+        }
+        _ => Err(format!(
+            "ERR unknown configuration parameter '{}'",
+            String::from_utf8_lossy(key)
+        )),
+    }
+}
+
+fn select_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Frame {
+    let Some(idx) = args.first().and_then(arg_bulk).and_then(|b| parse_i64(&b)) else {
+        return Frame::Error("ERR wrong number of arguments for 'select' command".into());
+    };
+    if !(0..16).contains(&idx) {
+        return Frame::Error("ERR DB index is out of range".into());
+    }
+    if idx != 0 && app.cluster.is_some() {
+        return Frame::Error("ERR SELECT is not allowed in cluster mode".into());
+    }
+    // Single shared database (documented simplification).
+    state.db_index = idx as u64;
+    Frame::Simple("OK".into())
+}
+
+fn reset_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Frame {
+    if !args.is_empty() {
+        return Frame::Error("ERR wrong number of arguments for 'reset' command".into());
+    }
+    // Leave subscribed mode, drop the transaction, forget watches.
+    let subs = std::mem::take(&mut state.subs);
+    let psubs = std::mem::take(&mut state.psubs);
+    app.pubsub.remove_conn(state.id, &subs, &psubs);
+    state.txn_queue = None;
+    state.txn_dirty = false;
+    state.watched.clear();
+    state.db_index = 0;
+    state.user = None;
+    Frame::Simple("RESET".into())
+}
+
+fn hello(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Frame {
+    let mut proto: u64 = 2;
+    let mut i = 0;
+    let mut auth: Option<(Option<bytes::Bytes>, bytes::Bytes)> = None;
+    while i < args.len() {
+        let flag = match &args[i] {
+            Frame::Bulk(b) => b.to_ascii_uppercase(),
+            _ => return Frame::Error("ERR syntax error".into()),
+        };
+        match flag.as_slice() {
+            b"SETNAME" => {
+                let Some(name) = args.get(i + 1).and_then(arg_bulk) else {
+                    return Frame::Error("ERR syntax error".into());
+                };
+                if let Some(c) = state.client.as_ref() {
+                    *c.name.lock() = String::from_utf8_lossy(&name).into_owned();
+                }
+                i += 2;
+                continue;
+            }
+            _ if flag.as_slice() == b"AUTH" => {
+                // HELLO ... AUTH user pass | AUTH pass (default user). A
+                // following SETNAME flag disambiguates the single-pass form.
+                let Some(a) = args.get(i + 1).and_then(arg_bulk) else {
+                    return Frame::Error("ERR syntax error".into());
+                };
+                match args.get(i + 2).and_then(arg_bulk) {
+                    Some(b) if b.to_ascii_uppercase().as_slice() != b"SETNAME" => {
+                        auth = Some((Some(a), b));
+                        i += 3;
+                    }
+                    _ => {
+                        auth = Some((None, a));
+                        i += 2;
+                    }
+                }
+                continue;
+            }
+            _ => {
+                // Bare version number (HELLO 2 / HELLO 3).
+                match std::str::from_utf8(&flag)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    Some(2) => proto = 2,
+                    Some(3) => {
+                        // Truthful downgrade: we speak RESP2 only.
+                        proto = 2;
+                    }
+                    _ => return Frame::Error("NOPROTO unsupported protocol version".into()),
+                }
+            }
+        }
+        i += 1;
+    }
+    let _ = (proto,);
+    if let Some((user, pass)) = auth {
+        let name = match user {
+            Some(u) => String::from_utf8_lossy(&u).into_owned(),
+            None => "default".to_string(),
+        };
+        match app.users.get(&name) {
+            Some(u) if u.check_password(&pass) => state.user = Some(u.clone()),
+            _ => {
+                return Frame::Error(
+                    "WRONGPASS invalid username-password pair or user is disabled.".into(),
+                );
+            }
+        }
+    }
+    let _ = app;
+    Frame::Map(vec![
+        (
+            Frame::Bulk(Bytes::from_static(b"server")),
+            Frame::Bulk(Bytes::from_static(b"daikon")),
+        ),
+        (
+            Frame::Bulk(Bytes::from_static(b"version")),
+            Frame::Bulk(Bytes::from(env!("CARGO_PKG_VERSION").as_bytes())),
+        ),
+        (Frame::Bulk(Bytes::from_static(b"proto")), Frame::Integer(2)),
+        (
+            Frame::Bulk(Bytes::from_static(b"id")),
+            Frame::Integer(state.id as i64),
+        ),
+        (
+            Frame::Bulk(Bytes::from_static(b"mode")),
+            Frame::Bulk(Bytes::from_static(b"standalone")),
+        ),
+        (
+            Frame::Bulk(Bytes::from_static(b"role")),
+            Frame::Bulk(Bytes::from_static(b"master")),
+        ),
+        (
+            Frame::Bulk(Bytes::from_static(b"modules")),
+            Frame::Array(vec![]),
+        ),
+    ])
+}
+
+fn keys_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(pat) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'keys' command".into());
+    };
+    let keys = app.db.keys_matching(|k| crate::pubsub::glob_match(&pat, k));
+    Frame::Array(keys.into_iter().map(Frame::Bulk).collect())
+}
+
+// ---------- ACL (5b MVP) ----------
+
+fn auth_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    let (username, password) = match args.len() {
+        1 => {
+            let Some(p) = arg_bulk(&args[0]) else {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'auth' command".into(),
+                    )],
+                    vec![],
+                );
+            };
+            ("default".to_string(), p)
+        }
+        2 => {
+            let (Some(u), Some(p)) = (arg_bulk(&args[0]), arg_bulk(&args[1])) else {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'auth' command".into(),
+                    )],
+                    vec![],
+                );
+            };
+            (String::from_utf8_lossy(&u).into_owned(), p)
+        }
+        _ => {
+            // Matches Redis: excess AUTH arguments are a syntax error
+            // (bare AUTH is still caught by the table arity check).
+            return (vec![Frame::Error("ERR syntax error".into())], vec![]);
+        }
+    };
+    match app.users.get(&username) {
+        Some(u) if u.check_password(&password) => {
+            state.user = Some(u.clone());
+            (vec![Frame::Simple("OK".into())], vec![])
+        }
+        _ => (
+            vec![Frame::Error(
+                "WRONGPASS invalid username-password pair or user is disabled.".into(),
+            )],
+            vec![],
+        ),
+    }
+}
+
+fn acl_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return (
+            vec![Frame::Error(
+                "ERR wrong number of arguments for 'acl' command".into(),
+            )],
+            vec![],
+        );
+    };
+    // ACL command itself requires the acl privilege... MVP: any authenticated
+    // (or open-mode) connection may manage users; NOPERM gate above already
+    // enforces command allowlists. WHOAMI works pre-auth (needed for probing).
+    match sub.to_ascii_uppercase().as_slice() {
+        b"WHOAMI" => {
+            if !args[1..].is_empty() {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|whoami' command".into(),
+                    )],
+                    vec![],
+                );
+            }
+            let name = match state.user.as_ref() {
+                Some(u) => u.name.clone(),
+                None => "default".to_string(),
+            };
+            (vec![Frame::Bulk(Bytes::from(name.into_bytes()))], vec![])
+        }
+        b"SETUSER" => {
+            if args.len() < 2 {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|setuser' command".into(),
+                    )],
+                    vec![],
+                );
+            }
+            let Some(name) = arg_bulk(&args[1]) else {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|setuser' command".into(),
+                    )],
+                    vec![],
+                );
+            };
+            let name = String::from_utf8_lossy(&name).into_owned();
+            let rules: Vec<Vec<u8>> = args[2..]
+                .iter()
+                .filter_map(arg_bulk)
+                .map(|b| b.to_vec())
+                .collect();
+            if rules.len() + 2 != args.len() {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|setuser' command".into(),
+                    )],
+                    vec![],
+                );
+            }
+            let mut user = match app.users.get(&name) {
+                Some(u) => (**u).clone(),
+                None => crate::acl::AclUser {
+                    name: name.clone(),
+                    enabled: false,
+                    nopass: false,
+                    pass_hashes: Vec::new(),
+                    allow_all: false,
+                    allowed: std::collections::HashSet::new(),
+                    denied: std::collections::HashSet::new(),
+                },
+            };
+            match crate::acl::apply_rules(&mut user, &rules) {
+                Ok(()) => {
+                    app.users.insert(name, std::sync::Arc::new(user));
+                    (vec![Frame::Simple("OK".into())], vec![])
+                }
+                Err(e) => (vec![Frame::Error(e)], vec![]),
+            }
+        }
+        b"DELUSER" => {
+            if args.len() < 2 {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|deluser' command".into(),
+                    )],
+                    vec![],
+                );
+            }
+            let mut n = 0;
+            for f in &args[1..] {
+                let Some(name) = arg_bulk(f) else {
+                    return (
+                        vec![Frame::Error(
+                            "ERR wrong number of arguments for 'acl|deluser' command".into(),
+                        )],
+                        vec![],
+                    );
+                };
+                let name = String::from_utf8_lossy(&name);
+                if name == "default" {
+                    return (
+                        vec![Frame::Error(
+                            "ERR The 'default' user cannot be removed".into(),
+                        )],
+                        vec![],
+                    );
+                }
+                if app.users.remove(name.as_ref()).is_some() {
+                    n += 1;
+                }
+            }
+            (vec![Frame::Integer(n)], vec![])
+        }
+        b"GETUSER" => {
+            if args.len() != 2 {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|getuser' command".into(),
+                    )],
+                    vec![],
+                );
+            }
+            let Some(name) = arg_bulk(&args[1]) else {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|getuser' command".into(),
+                    )],
+                    vec![],
+                );
+            };
+            let name = String::from_utf8_lossy(&name);
+            match app.users.get(name.as_ref()) {
+                None => (vec![Frame::Null], vec![]),
+                Some(u) => {
+                    let mut cmds = String::new();
+                    if u.allow_all {
+                        cmds.push_str("+@all ");
+                    } else {
+                        cmds.push_str("-@all ");
+                    }
+                    let mut allow: Vec<&Vec<u8>> = u.allowed.iter().collect();
+                    allow.sort();
+                    for c in allow {
+                        cmds.push('+');
+                        cmds.push_str(&String::from_utf8_lossy(c));
+                        cmds.push(' ');
+                    }
+                    let mut denied: Vec<&Vec<u8>> = u.denied.iter().collect();
+                    denied.sort();
+                    for c in denied {
+                        cmds.push('-');
+                        cmds.push_str(&String::from_utf8_lossy(c));
+                        cmds.push(' ');
+                    }
+                    let cmds = cmds.trim_end().to_string();
+                    let hashes: Vec<Frame> = u
+                        .pass_hashes
+                        .iter()
+                        .map(|h| {
+                            Frame::Bulk(Bytes::from(
+                                h.iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>()
+                                    .into_bytes(),
+                            ))
+                        })
+                        .collect();
+                    (
+                        vec![Frame::Map(vec![
+                            (
+                                Frame::Bulk(Bytes::from_static(b"flags")),
+                                Frame::Array(vec![
+                                    if u.enabled {
+                                        Frame::Bulk(Bytes::from_static(b"on"))
+                                    } else {
+                                        Frame::Bulk(Bytes::from_static(b"off"))
+                                    },
+                                    if u.nopass {
+                                        Frame::Bulk(Bytes::from_static(b"nopass"))
+                                    } else {
+                                        Frame::Bulk(Bytes::from_static(b"resetpass"))
+                                    },
+                                ]),
+                            ),
+                            (
+                                Frame::Bulk(Bytes::from_static(b"passwords")),
+                                Frame::Array(hashes),
+                            ),
+                            (
+                                Frame::Bulk(Bytes::from_static(b"commands")),
+                                Frame::Bulk(Bytes::from(cmds.into_bytes())),
+                            ),
+                            (
+                                Frame::Bulk(Bytes::from_static(b"keys")),
+                                Frame::Bulk(Bytes::from_static(b"")),
+                            ),
+                        ])],
+                        vec![],
+                    )
+                }
+            }
+        }
+        b"LIST" => {
+            if !args[1..].is_empty() {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|list' command".into(),
+                    )],
+                    vec![],
+                );
+            }
+            (
+                vec![Frame::Array(
+                    crate::acl::render_aclfile(
+                        &app.users
+                            .iter()
+                            .map(|e| (e.key().clone(), e.value().clone()))
+                            .collect(),
+                    )
+                    .lines()
+                    .map(|l| Frame::Bulk(Bytes::copy_from_slice(l.as_bytes())))
+                    .collect(),
+                )],
+                vec![],
+            )
+        }
+        b"USERS" => {
+            if !args[1..].is_empty() {
+                return (
+                    vec![Frame::Error(
+                        "ERR wrong number of arguments for 'acl|users' command".into(),
+                    )],
+                    vec![],
+                );
+            }
+            let mut names: Vec<String> = app.users.iter().map(|e| e.key().clone()).collect();
+            names.sort();
+            (
+                vec![Frame::Array(
+                    names
+                        .into_iter()
+                        .map(|n| Frame::Bulk(Bytes::from(n.into_bytes())))
+                        .collect(),
+                )],
+                vec![],
+            )
+        }
+        _ => (
+            vec![Frame::Error("ERR unknown subcommand. Try ACL HELP.".into())],
+            vec![],
+        ),
     }
 }
