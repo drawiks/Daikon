@@ -612,6 +612,15 @@ pub struct SetOpts {
     pub keep_ttl: bool,
 }
 
+/// Secondary index (Phase 6d): one hash FIELD's values -> keys holding
+/// them. Definitions live here; content is maintained on every hash write
+/// and rebuilt by backfill scan on CREATE (and RDB load).
+#[derive(Debug, Default)]
+pub struct SecIndex {
+    pub field: Bytes,
+    pub map: HashMap<Bytes, HashSet<Bytes>>,
+}
+
 #[derive(Debug, Default)]
 pub struct Db {
     map: DashMap<Bytes, Entry>,
@@ -625,6 +634,8 @@ pub struct Db {
     pub lfu_log_factor: std::sync::atomic::AtomicU8,
     /// LFU decay period in minutes.
     pub lfu_decay_minutes: std::sync::atomic::AtomicU16,
+    /// Secondary index definitions by name.
+    pub indexes: DashMap<String, SecIndex>,
 }
 
 impl Db {
@@ -755,6 +766,7 @@ impl Db {
                 // Expired entries always carry a TTL by construction.
                 if let Some((_, old)) = self.map.remove(key) {
                     self.account_remove(key, &old.value, old.expires_at.is_some());
+                    self.unindex_key(key, &old.value);
                 }
                 return true;
             }
@@ -807,6 +819,8 @@ impl Db {
                     return Some(false);
                 }
                 let old = o.insert(entry);
+                drop(o); // release the shard guard before index maintenance
+                self.unindex_key(&key, &old.value);
                 self.account_insert(&key, &value, expires_at.is_some(), Some(&old));
             }
         }
@@ -821,6 +835,7 @@ impl Db {
             .filter(|k| match self.map.remove(*k) {
                 Some((_, old)) => {
                     self.account_remove(k, &old.value, old.expires_at.is_some());
+                    self.unindex_key(k, &old.value);
                     true
                 }
                 None => false,
@@ -1333,6 +1348,119 @@ impl Db {
         Ok(Some(el))
     }
 
+    // ---------- Secondary indexes (Phase 6d) ----------
+
+    /// Move one hash field's membership: out of the old value's set, into
+    /// the new one. Either side None skips that half. No-op when no index
+    /// covers the field (the common fast path).
+    fn index_membership(
+        &self,
+        key: &Bytes,
+        field: &Bytes,
+        old: Option<&Bytes>,
+        new: Option<&Bytes>,
+    ) {
+        if self.indexes.is_empty() {
+            return;
+        }
+        for mut idx in self.indexes.iter_mut() {
+            if idx.field != *field {
+                continue;
+            }
+            if let Some(o) = old {
+                if let Some(set) = idx.map.get_mut(o) {
+                    set.remove(key);
+                    if set.is_empty() {
+                        idx.map.remove(o);
+                    }
+                }
+            }
+            if let Some(n) = new {
+                idx.map.entry(n.clone()).or_default().insert(key.clone());
+            }
+        }
+    }
+
+    /// Drop a disappearing hash key from every index covering its fields.
+    fn unindex_key(&self, key: &Bytes, old: &Value) {
+        let Value::Hash(h) = old else {
+            return;
+        };
+        if self.indexes.is_empty() {
+            return;
+        }
+        for mut idx in self.indexes.iter_mut() {
+            let fv = h.get(&idx.field).cloned();
+            if let Some(fv) = fv {
+                if let Some(set) = idx.map.get_mut(&fv) {
+                    set.remove(key);
+                    if set.is_empty() {
+                        idx.map.remove(&fv);
+                    }
+                }
+            }
+        }
+    }
+
+    /// INDEX.CREATE: register the definition and backfill from live hashes.
+    /// True when created. Re-creating the SAME field is a no-op true
+    /// (idempotent: AOF replay after an RDB restore must not fail startup);
+    /// a different field on the same name is false.
+    pub fn index_create(&self, name: String, field: Bytes) -> bool {
+        if let Some(idx) = self.indexes.get(&name) {
+            return idx.field == field;
+        }
+        self.indexes.insert(
+            name.clone(),
+            SecIndex {
+                field: field.clone(),
+                map: HashMap::new(),
+            },
+        );
+        // Backfill in two phases: collect under read guards, then index per
+        // key (expiry may fire between phases; unindex on death keeps it exact).
+        let keys: Vec<Bytes> = self
+            .map
+            .iter()
+            .filter(|e| matches!(e.value, Value::Hash(_)))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in keys {
+            self.expire_if_needed(&k);
+            if let Some(Value::Hash(h)) = self.map.get(&k).map(|e| e.value.clone()) {
+                if let Some(fv) = h.get(&field) {
+                    self.index_membership(&k, &field, None, Some(fv));
+                }
+            }
+        }
+        true
+    }
+
+    /// INDEX.DROP: true when something was removed.
+    pub fn index_drop(&self, name: &str) -> bool {
+        self.indexes.remove(name).is_some()
+    }
+
+    /// INDEX.LIST: sorted names.
+    pub fn index_list(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.indexes.iter().map(|e| e.key().clone()).collect();
+        out.sort();
+        out
+    }
+
+    /// INDEX.SEARCH: sorted keys whose indexed field equals the value.
+    /// None when the index does not exist.
+    pub fn index_search(&self, name: &str, val: &[u8]) -> Option<Vec<Bytes>> {
+        let idx = self.indexes.get(name)?;
+        let mut out: Vec<Bytes> = idx
+            .map
+            .get(val)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        out.sort();
+        Some(out)
+    }
+
     // ---------- Hashes ----------
 
     /// HSET key field value [field value ...]. Returns number of NEW fields.
@@ -1340,11 +1468,17 @@ impl Db {
     pub fn hset(&self, key: Bytes, pairs: Vec<(Bytes, Bytes)>) -> DbResult<usize> {
         use std::sync::atomic::Ordering::Relaxed;
         self.expire_if_needed(&key);
-        match self.map.entry(key.clone()) {
+        let indexed = !self.indexes.is_empty();
+        // (field, old, new) collected under the guard, applied after it.
+        let mut pending: Vec<(Bytes, Option<Bytes>, Bytes)> = Vec::new();
+        let out = match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let mut m = HashMap::with_capacity(pairs.len());
                 let mut added = 0;
                 for (f, val) in pairs {
+                    if indexed {
+                        pending.push((f.clone(), None, val.clone()));
+                    }
                     if m.insert(f, val).is_none() {
                         added += 1;
                     }
@@ -1366,6 +1500,7 @@ impl Db {
                     for (f, val) in pairs {
                         let flen = f.len() as u64;
                         let vlen = val.len() as u64;
+                        let track = indexed.then(|| (f.clone(), val.clone()));
                         match m.insert(f, val) {
                             None => {
                                 added += 1;
@@ -1373,7 +1508,14 @@ impl Db {
                             }
                             Some(old) => {
                                 delta += vlen as i64 - old.len() as i64;
+                                if let Some((f, v)) = track {
+                                    pending.push((f, Some(old), v));
+                                    continue;
+                                }
                             }
+                        }
+                        if let Some((f, v)) = track {
+                            pending.push((f, None, v));
                         }
                     }
                     if delta >= 0 {
@@ -1386,7 +1528,11 @@ impl Db {
                 }
                 _ => Err(DbError::WrongType),
             },
+        };
+        for (f, old, new) in &pending {
+            self.index_membership(&key, f, old.as_ref(), Some(new));
         }
+        out
     }
 
     pub fn hget(&self, key: &[u8], field: &[u8]) -> DbResult<Option<Bytes>> {
@@ -1419,7 +1565,9 @@ impl Db {
         use std::sync::atomic::Ordering::Relaxed;
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key.clone()) {
+        let indexed = !self.indexes.is_empty();
+        let mut pending: Vec<(Bytes, Bytes)> = Vec::new(); // (field, old)
+        let out = match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Hash(m) => {
@@ -1429,6 +1577,9 @@ impl Db {
                         if let Some(old) = m.remove(f) {
                             freed += f.len() as u64 + old.len() as u64 + 48;
                             n += 1;
+                            if indexed {
+                                pending.push((f.clone(), old));
+                            }
                         }
                     }
                     self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
@@ -1448,7 +1599,11 @@ impl Db {
                 }
                 _ => Err(DbError::WrongType),
             },
+        };
+        for (f, old) in &pending {
+            self.index_membership(&key, f, Some(old), None);
         }
+        out
     }
 
     pub fn hexists(&self, key: &[u8], field: &[u8]) -> DbResult<bool> {
@@ -1493,9 +1648,17 @@ impl Db {
     pub fn hincrby(&self, key: &[u8], field: &[u8], delta: i64) -> DbResult<i64> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        let indexed = !self.indexes.is_empty();
+        // Index maintenance collected under the guard, applied after it:
+        // single-field change + optional wholesale replaced hash.
+        let mut pending: Option<(Bytes, Option<Bytes>, Bytes)> = None;
+        let mut replaced: Option<Value> = None;
+        let out = match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let val = Bytes::from(delta.to_string().into_bytes());
+                if indexed {
+                    pending = Some((Bytes::copy_from_slice(field), None, val.clone()));
+                }
                 v.insert(Entry::new(
                     Value::Hash(HashMap::from([(Bytes::copy_from_slice(field), val)])),
                     None,
@@ -1506,44 +1669,64 @@ impl Db {
                 let e = o.get_mut();
                 if e.is_expired(Self::now()) {
                     let val = Bytes::from(delta.to_string().into_bytes());
+                    if indexed {
+                        replaced = Some(e.value.clone());
+                        pending = Some((Bytes::copy_from_slice(field), None, val.clone()));
+                    }
                     e.value = Value::Hash(HashMap::from([(Bytes::copy_from_slice(field), val)]));
                     e.expires_at = None;
-                    return Ok(delta);
-                }
-                let new = match &e.value {
-                    Value::Hash(m) => match m.get(field) {
-                        Some(v) => {
-                            let cur: i64 = std::str::from_utf8(v)
-                                .ok()
-                                .and_then(|s| s.trim().parse().ok())
-                                .ok_or(DbError::NotInt)?;
-                            cur + delta
+                    Ok(delta)
+                } else {
+                    let new = match &e.value {
+                        Value::Hash(m) => match m.get(field) {
+                            Some(v) => {
+                                let cur: i64 = std::str::from_utf8(v)
+                                    .ok()
+                                    .and_then(|s| s.trim().parse().ok())
+                                    .ok_or(DbError::NotInt)?;
+                                cur + delta
+                            }
+                            None => delta,
+                        },
+                        _ => return Err(DbError::WrongType),
+                    };
+                    let val = Bytes::from(new.to_string().into_bytes());
+                    match &mut e.value {
+                        Value::Hash(m) => {
+                            let old_len = m.get(field).map(|b| b.len() as u64).unwrap_or(0);
+                            let is_new = !m.contains_key(field);
+                            let vlen = val.len() as u64;
+                            if indexed {
+                                pending = Some((
+                                    Bytes::copy_from_slice(field),
+                                    m.get(field).cloned(),
+                                    val.clone(),
+                                ));
+                            }
+                            m.insert(Bytes::copy_from_slice(field), val);
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let delta_bytes =
+                                vlen + if is_new { field.len() as u64 + 48 } else { 0 };
+                            if delta_bytes >= old_len {
+                                self.used_bytes.fetch_add(delta_bytes - old_len, Relaxed);
+                            } else {
+                                self.used_bytes
+                                    .fetch_sub((old_len - delta_bytes).min(self.used()), Relaxed);
+                            }
                         }
-                        None => delta,
-                    },
-                    _ => return Err(DbError::WrongType),
-                };
-                let val = Bytes::from(new.to_string().into_bytes());
-                match &mut e.value {
-                    Value::Hash(m) => {
-                        let old_len = m.get(field).map(|b| b.len() as u64).unwrap_or(0);
-                        let is_new = !m.contains_key(field);
-                        let vlen = val.len() as u64;
-                        m.insert(Bytes::copy_from_slice(field), val);
-                        use std::sync::atomic::Ordering::Relaxed;
-                        let delta_bytes = vlen + if is_new { field.len() as u64 + 48 } else { 0 };
-                        if delta_bytes >= old_len {
-                            self.used_bytes.fetch_add(delta_bytes - old_len, Relaxed);
-                        } else {
-                            self.used_bytes
-                                .fetch_sub((old_len - delta_bytes).min(self.used()), Relaxed);
-                        }
+                        _ => unreachable!(),
                     }
-                    _ => unreachable!(),
+                    Ok(new)
                 }
-                Ok(new)
             }
+        };
+        if let Some(old_hash) = replaced {
+            self.unindex_key(&key, &old_hash);
         }
+        if let Some((f, o, n)) = &pending {
+            self.index_membership(&key, f, o.as_ref(), Some(n));
+        }
+        out
     }
 
     /// HINCRBYFLOAT: same but f64; result formatted Redis-style.
@@ -1554,9 +1737,15 @@ impl Db {
         }
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.entry(key) {
+        let indexed = !self.indexes.is_empty();
+        let mut pending: Option<(Bytes, Option<Bytes>, Bytes)> = None;
+        let mut replaced: Option<Value> = None;
+        let out = match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 let val = Bytes::from(format_float(delta).into_bytes());
+                if indexed {
+                    pending = Some((Bytes::copy_from_slice(field), None, val.clone()));
+                }
                 v.insert(Entry::new(
                     Value::Hash(HashMap::from([(
                         Bytes::copy_from_slice(field),
@@ -1570,53 +1759,75 @@ impl Db {
                 let e = o.get_mut();
                 if e.is_expired(Self::now()) {
                     let val = Bytes::from(format_float(delta).into_bytes());
+                    if indexed {
+                        replaced = Some(e.value.clone());
+                        pending = Some((Bytes::copy_from_slice(field), None, val.clone()));
+                    }
                     e.value = Value::Hash(HashMap::from([(
                         Bytes::copy_from_slice(field),
                         val.clone(),
                     )]));
                     e.expires_at = None;
-                    return Ok(val);
-                }
-                let new = match &e.value {
-                    Value::Hash(m) => match m.get(field) {
-                        Some(v) => {
-                            let cur: f64 = std::str::from_utf8(v)
-                                .ok()
-                                .and_then(|s| s.trim().parse().ok())
-                                .ok_or(DbError::NotInt)?;
-                            cur + delta
+                    Ok(val)
+                } else {
+                    let new = match &e.value {
+                        Value::Hash(m) => match m.get(field) {
+                            Some(v) => {
+                                let cur: f64 = std::str::from_utf8(v)
+                                    .ok()
+                                    .and_then(|s| s.trim().parse().ok())
+                                    .ok_or(DbError::NotInt)?;
+                                cur + delta
+                            }
+                            None => delta,
+                        },
+                        _ => return Err(DbError::WrongType),
+                    };
+                    let val = Bytes::from(format_float(new).into_bytes());
+                    match &mut e.value {
+                        Value::Hash(m) => {
+                            let old_len = m.get(field).map(|b| b.len() as u64).unwrap_or(0);
+                            let is_new = !m.contains_key(field);
+                            let vlen = val.len() as u64;
+                            if indexed {
+                                pending = Some((
+                                    Bytes::copy_from_slice(field),
+                                    m.get(field).cloned(),
+                                    val.clone(),
+                                ));
+                            }
+                            m.insert(Bytes::copy_from_slice(field), val.clone());
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let delta_bytes =
+                                vlen + if is_new { field.len() as u64 + 48 } else { 0 };
+                            if delta_bytes >= old_len {
+                                self.used_bytes.fetch_add(delta_bytes - old_len, Relaxed);
+                            } else {
+                                self.used_bytes
+                                    .fetch_sub((old_len - delta_bytes).min(self.used()), Relaxed);
+                            }
                         }
-                        None => delta,
-                    },
-                    _ => return Err(DbError::WrongType),
-                };
-                let val = Bytes::from(format_float(new).into_bytes());
-                match &mut e.value {
-                    Value::Hash(m) => {
-                        let old_len = m.get(field).map(|b| b.len() as u64).unwrap_or(0);
-                        let is_new = !m.contains_key(field);
-                        let vlen = val.len() as u64;
-                        m.insert(Bytes::copy_from_slice(field), val.clone());
-                        use std::sync::atomic::Ordering::Relaxed;
-                        let delta_bytes = vlen + if is_new { field.len() as u64 + 48 } else { 0 };
-                        if delta_bytes >= old_len {
-                            self.used_bytes.fetch_add(delta_bytes - old_len, Relaxed);
-                        } else {
-                            self.used_bytes
-                                .fetch_sub((old_len - delta_bytes).min(self.used()), Relaxed);
-                        }
+                        _ => unreachable!(),
                     }
-                    _ => unreachable!(),
+                    Ok(val)
                 }
-                Ok(val)
             }
+        };
+        if let Some(old_hash) = replaced {
+            self.unindex_key(&key, &old_hash);
         }
+        if let Some((f, o, n)) = &pending {
+            self.index_membership(&key, f, o.as_ref(), Some(n));
+        }
+        out
     }
 
     /// HSETNX: set field only if it doesn't exist. Returns 1 if set, 0 if not.
     pub fn hsetnx(&self, key: Bytes, field: Bytes, val: Bytes) -> DbResult<bool> {
         self.expire_if_needed(&key);
-        match self.map.entry(key.clone()) {
+        let indexed = !self.indexes.is_empty();
+        let track = indexed.then(|| (field.clone(), val.clone()));
+        let out = match self.map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 use std::sync::atomic::Ordering::Relaxed;
                 self.used_bytes.fetch_add(
@@ -1644,7 +1855,11 @@ impl Db {
                 },
                 _ => Err(DbError::WrongType),
             },
+        };
+        if let (Ok(true), Some((f, v))) = (&out, track) {
+            self.index_membership(&key, &f, None, Some(&v));
         }
+        out
     }
 
     // ---------- Sets ----------
@@ -2774,7 +2989,9 @@ impl Db {
         out
     }
 
-    /// TS.CREATE: empty series with labels. Any existing key is an error.
+    /// TS.CREATE: empty series with labels. Existing series is a no-op Ok
+    /// (idempotent: AOF replay after an RDB restore must not fail startup);
+    /// any other type is WrongType.
     pub fn ts_create(&self, key: Bytes, labels: Vec<(Bytes, Bytes)>) -> DbResult<()> {
         self.expire_if_needed(&key);
         match self.map.entry(key.clone()) {
@@ -2790,9 +3007,10 @@ impl Db {
                     .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
                 Ok(())
             }
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                Err(DbError::StreamMsg("ERR key already exists"))
-            }
+            dashmap::mapref::entry::Entry::Occupied(o) => match &o.get().value {
+                Value::Series(_) => Ok(()),
+                _ => Err(DbError::WrongType),
+            },
         }
     }
 
@@ -3403,6 +3621,7 @@ impl Db {
         match self.map.remove(&key) {
             Some((_, old)) => {
                 self.account_remove(&key, &old.value, old.expires_at.is_some());
+                self.unindex_key(&key, &old.value);
                 Some(key)
             }
             None => None,
@@ -3464,6 +3683,10 @@ impl Db {
         self.expiries.lock().unwrap().clear();
         self.used_bytes.store(0, Relaxed);
         self.expires_count.store(0, Relaxed);
+        // Definitions survive; content is gone with the keys.
+        for mut idx in self.indexes.iter_mut() {
+            idx.map.clear();
+        }
     }
 
     /// Point-in-time-ish snapshot for persistence: (key, value, TTL remaining in ms).
@@ -3511,6 +3734,7 @@ impl Db {
             .insert(key.clone(), Entry::new(value.clone(), expires_at))
         {
             self.account_remove(&key, &old.value, old.expires_at.is_some());
+            self.unindex_key(&key, &old.value);
         }
         self.used_bytes.fetch_add(
             Self::estimate_entry(&key, &value),
@@ -4781,7 +5005,17 @@ mod tests {
             vec![(Bytes::from_static(b"host"), Bytes::from_static(b"a"))],
         )
         .unwrap();
-        assert!(db.ts_create(k.clone(), vec![]).is_err()); // exists
+        assert!(db.ts_create(k.clone(), vec![]).is_ok()); // idempotent
+        db.set(
+            Bytes::from_static(b"other"),
+            Value::Int(1),
+            SetOpts::default(),
+        );
+        assert_eq!(
+            db.ts_create(Bytes::from_static(b"other"), vec![])
+                .map(|_| ()),
+            Err(DbError::WrongType)
+        );
         for (t, v) in [(0, 1.0), (10, 2.0), (20, 3.0), (70, 4.0)] {
             assert_eq!(db.ts_add(k.clone(), t, v), Ok(t));
         }
@@ -4872,6 +5106,43 @@ mod tests {
         let val = db.get(b"big").unwrap();
         let back: Value = bincode::deserialize(&bincode::serialize(&val).unwrap()).unwrap();
         assert_eq!(val, back);
+    }
+
+    #[test]
+    fn secondary_index_maintenance() {
+        let db = db();
+        let f = |s: &str| Bytes::copy_from_slice(s.as_bytes());
+        let (h1, h2) = (f("h1"), f("h2"));
+        db.hset(h1.clone(), vec![(f("age"), f("30")), (f("n"), f("a"))])
+            .unwrap();
+        db.hset(h2.clone(), vec![(f("age"), f("30"))]).unwrap();
+        assert!(db.index_create("by_age".into(), f("age")));
+        assert!(!db.index_create("by_age".into(), f("other"))); // same name, other field
+        assert!(db.index_create("by_age".into(), f("age"))); // idempotent
+        assert_eq!(db.index_list(), vec!["by_age".to_string()]);
+        assert_eq!(
+            db.index_search("by_age", b"30").unwrap(),
+            vec![h1.clone(), h2.clone()]
+        );
+        // Overwrite moves membership; hincrby moves it too.
+        db.hset(h1.clone(), vec![(f("age"), f("31"))]).unwrap();
+        assert_eq!(db.index_search("by_age", b"30").unwrap(), vec![h2.clone()]);
+        db.hincrby(&h2, b"age", 1).unwrap();
+        assert!(db.index_search("by_age", b"30").unwrap().is_empty());
+        assert_eq!(
+            db.index_search("by_age", b"31").unwrap(),
+            vec![h1.clone(), h2.clone()]
+        );
+        // HDEL and DEL remove; DROP removes the definition.
+        db.hdel(&h1, &[f("age")]).unwrap();
+        assert_eq!(db.index_search("by_age", b"31").unwrap(), vec![h2.clone()]);
+        db.hset(h1.clone(), vec![(f("age"), f("31"))]).unwrap();
+        db.del(std::slice::from_ref(&h1));
+        assert_eq!(db.index_search("by_age", b"31").unwrap(), vec![h2.clone()]);
+        assert!(db.index_drop("by_age"));
+        assert!(!db.index_drop("by_age"));
+        assert_eq!(db.index_search("by_age", b"31"), None);
+        assert!(db.index_list().is_empty());
     }
 
     #[test]

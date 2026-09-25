@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use thiserror::Error;
 
-pub const RDB_VERSION: u8 = 1;
+pub const RDB_VERSION: u8 = 2;
 const MAGIC: &[u8; 6] = b"DKNRDB";
 const EOF_MARKER: u32 = 0xFFFF_FFFF;
 
@@ -43,12 +43,14 @@ impl From<bincode::Error> for RdbError {
 pub struct SaveStats {
     pub keys: usize,
     pub bytes: u64,
+    pub indexes: usize,
 }
 
 #[derive(Debug, Default)]
 pub struct LoadStats {
     pub keys: usize,
     pub skipped_expired: usize,
+    pub indexes: usize,
 }
 
 /// Write a snapshot of `db` to `path` atomically (tmp + fsync + rename).
@@ -56,6 +58,14 @@ pub fn save(db: &Db, path: &Path) -> RdbResult<SaveStats> {
     let entries = db.snapshot();
     let tmp = tmp_path(path);
     let mut bytes = 0u64;
+    // v2 trailer: index definitions (name, field); load backfills content
+    // from the entries, so only defs are stored.
+    let mut defs: Vec<(String, Vec<u8>)> = db
+        .indexes
+        .iter()
+        .map(|e| (e.key().clone(), e.value().field.to_vec()))
+        .collect();
+    defs.sort();
     {
         let file = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::new(file);
@@ -72,6 +82,12 @@ pub fn save(db: &Db, path: &Path) -> RdbResult<SaveStats> {
         }
         w.write_all(&EOF_MARKER.to_le_bytes())?;
         bytes += 4;
+        let payload = bincode::serialize(&defs)?;
+        let crc = crc32fast::hash(&payload);
+        w.write_all(&(payload.len() as u32).to_le_bytes())?;
+        w.write_all(&payload)?;
+        w.write_all(&crc.to_le_bytes())?;
+        bytes += 8 + payload.len() as u64;
         w.flush()?;
         w.get_ref().sync_all()?;
     }
@@ -85,6 +101,7 @@ pub fn save(db: &Db, path: &Path) -> RdbResult<SaveStats> {
     Ok(SaveStats {
         keys: entries.len(),
         bytes,
+        indexes: defs.len(),
     })
 }
 
@@ -107,7 +124,7 @@ pub fn load(db: &Db, path: &Path) -> RdbResult<LoadStats> {
     pos += MAGIC.len();
     let version = need(pos, 1)?[0];
     pos += 1;
-    if version != RDB_VERSION {
+    if version != 1 && version != RDB_VERSION {
         return Err(RdbError::BadVersion(version));
     }
 
@@ -115,8 +132,30 @@ pub fn load(db: &Db, path: &Path) -> RdbResult<LoadStats> {
         let len = u32::from_le_bytes(need(pos, 4)?.try_into().unwrap());
         pos += 4;
         if len == EOF_MARKER {
+            if version == 1 {
+                if pos != data.len() {
+                    return Err(RdbError::Corrupt); // trailing garbage
+                }
+                break;
+            }
+            // v2 trailer: index definitions; backfill from loaded entries.
+            let len = u32::from_le_bytes(need(pos, 4)?.try_into().unwrap());
+            pos += 4;
+            let payload = need(pos, len as usize)?;
+            pos += len as usize;
+            let crc = u32::from_le_bytes(need(pos, 4)?.try_into().unwrap());
+            pos += 4;
+            if crc32fast::hash(payload) != crc {
+                return Err(RdbError::Corrupt);
+            }
             if pos != data.len() {
                 return Err(RdbError::Corrupt); // trailing garbage
+            }
+            let defs: Vec<(String, Vec<u8>)> = bincode::deserialize(payload)?;
+            for (name, field) in defs {
+                if db.index_create(name, bytes::Bytes::from(field)) {
+                    stats.indexes += 1;
+                }
             }
             break;
         }

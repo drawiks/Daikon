@@ -2810,9 +2810,12 @@ async fn timeseries_roundtrip() {
         s(&exec(&mut conn, &["TS.CREATE", "t", "LABELS", "host", "a"]).await),
         "OK"
     );
+    // Idempotent re-create; other types still refuse.
+    assert_eq!(s(&exec(&mut conn, &["TS.CREATE", "t"]).await), "OK");
+    assert_eq!(s(&exec(&mut conn, &["SET", "s", "x"]).await), "OK");
     assert_eq!(
-        s(&exec(&mut conn, &["TS.CREATE", "t"]).await),
-        "ERR: ERR key already exists"
+        s(&exec(&mut conn, &["TS.CREATE", "s"]).await),
+        "ERR: WRONGTYPE Operation against a key holding the wrong kind of value"
     );
     assert_eq!(int(&exec(&mut conn, &["TS.ADD", "t", "0", "1"]).await), 0);
     assert_eq!(int(&exec(&mut conn, &["TS.ADD", "t", "10", "2"]).await), 10);
@@ -2970,5 +2973,213 @@ async fn timeseries_aof_restart() {
             );
         }
         other => panic!("unexpected RANGE reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+    let mut conn = connect_to(port).await;
+
+    assert_eq!(
+        int(&exec(&mut conn, &["HSET", "u:1", "age", "30"]).await),
+        1
+    );
+    assert_eq!(
+        int(&exec(&mut conn, &["HSET", "u:2", "age", "30"]).await),
+        1
+    );
+    assert_eq!(
+        int(&exec(&mut conn, &["HSET", "u:3", "age", "31"]).await),
+        1
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["INDEX", "CREATE", "by_age", "FIELD", "age"]).await),
+        "OK"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["INDEX", "CREATE", "by_age", "FIELD", "age"]).await),
+        "OK"
+    );
+    match exec(&mut conn, &["INDEX", "LIST"]).await {
+        Frame::Array(names) => {
+            assert_eq!(names, vec![Frame::Bulk(Bytes::from_static(b"by_age"))]);
+        }
+        other => panic!("unexpected LIST reply {other:?}"),
+    }
+    match exec(&mut conn, &["INDEX", "SEARCH", "by_age", "30"]).await {
+        Frame::Array(keys) => {
+            assert_eq!(
+                keys,
+                vec![
+                    Frame::Bulk(Bytes::from_static(b"u:1")),
+                    Frame::Bulk(Bytes::from_static(b"u:2")),
+                ]
+            );
+        }
+        other => panic!("unexpected SEARCH reply {other:?}"),
+    }
+    // Hash writes maintain the index live.
+    assert_eq!(
+        int(&exec(&mut conn, &["HSET", "u:1", "age", "31"]).await),
+        0
+    );
+    match exec(&mut conn, &["INDEX", "SEARCH", "by_age", "30"]).await {
+        Frame::Array(keys) => {
+            assert_eq!(keys, vec![Frame::Bulk(Bytes::from_static(b"u:2"))]);
+        }
+        other => panic!("unexpected SEARCH reply {other:?}"),
+    }
+    assert_eq!(int(&exec(&mut conn, &["INDEX", "DROP", "by_age"]).await), 1);
+    assert_eq!(int(&exec(&mut conn, &["INDEX", "DROP", "by_age"]).await), 0);
+    assert_eq!(
+        s(&exec(&mut conn, &["INDEX", "SEARCH", "by_age", "30"]).await),
+        "ERR: ERR no such index"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["INDEX", "CREATE", "by_age", "FIELDS", "age"]).await),
+        "ERR: ERR syntax error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_rdb_restart() {
+    use tokio::net::TcpListener;
+
+    // RDB v2 trailer carries index definitions; content backfills on load.
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn = connect_to(port).await;
+    assert_eq!(
+        int(&exec(&mut conn, &["HSET", "u:1", "age", "30"]).await),
+        1
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["INDEX", "CREATE", "by_age", "FIELD", "age"]).await),
+        "OK"
+    );
+    assert_eq!(s(&exec(&mut conn, &["SAVE"]).await), "OK");
+    drop(conn);
+
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn2 = connect_to(port2).await;
+    match exec(&mut conn2, &["INDEX", "SEARCH", "by_age", "30"]).await {
+        Frame::Array(keys) => {
+            assert_eq!(keys, vec![Frame::Bulk(Bytes::from_static(b"u:1"))]);
+        }
+        other => panic!("unexpected SEARCH reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_aof_restart() {
+    use tokio::net::TcpListener;
+
+    // CREATE journals; replay after restart is idempotent (no fatal error).
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: true,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "no".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn = connect_to(port).await;
+    assert_eq!(
+        int(&exec(&mut conn, &["HSET", "u:1", "age", "30"]).await),
+        1
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["INDEX", "CREATE", "by_age", "FIELD", "age"]).await),
+        "OK"
+    );
+    drop(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
+
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn2 = connect_to(port2).await;
+    match exec(&mut conn2, &["INDEX", "SEARCH", "by_age", "30"]).await {
+        Frame::Array(keys) => {
+            assert_eq!(keys, vec![Frame::Bulk(Bytes::from_static(b"u:1"))]);
+        }
+        other => panic!("unexpected SEARCH reply {other:?}"),
     }
 }

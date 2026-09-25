@@ -468,6 +468,7 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("TS.ADD", 3, Some(3), h!(ts_add));
         def("TS.RANGE", 3, Some(6), h!(ts_range));
         def("TS.MRANGE", 2, None, h!(ts_mrange));
+        def("INDEX", 1, None, h!(index_cmd));
         def("SAVE", 0, Some(0), h!(save));
         def("BGSAVE", 0, Some(0), h!(bgsave));
         def("BGREWRITEAOF", 0, Some(0), h!(bgrewriteaof));
@@ -4051,4 +4052,86 @@ fn ts_mrange(app: &Arc<App>, args: &[Frame]) -> Frame {
             .map(|(k, pts)| Frame::Array(vec![Frame::Bulk(k), ts_samples(pts)]))
             .collect(),
     )
+}
+
+// ---------- Secondary indexes (6d) ----------
+
+fn index_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'index' command".into());
+    };
+    match sub.to_ascii_uppercase().as_slice() {
+        b"CREATE" => {
+            // INDEX.CREATE name FIELD field
+            let (Some(name), Some(kw), Some(field)) = (
+                args.get(1).and_then(arg_bulk),
+                args.get(2).and_then(arg_bulk),
+                args.get(3).and_then(arg_bulk),
+            ) else {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'index|create' command".into(),
+                );
+            };
+            if args.len() != 4 || !kw.eq_ignore_ascii_case(b"FIELD") {
+                return Frame::Error("ERR syntax error".into());
+            }
+            let Ok(name) = String::from_utf8(name.to_vec()) else {
+                return Frame::Error("ERR invalid index name".into());
+            };
+            if app.db.index_create(name, field) {
+                Frame::Simple("OK".into())
+            } else {
+                Frame::Error("ERR index already exists".into())
+            }
+        }
+        b"DROP" => {
+            if args.len() != 2 {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'index|drop' command".into(),
+                );
+            }
+            let Some(name) = args.get(1).and_then(arg_bulk) else {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'index|drop' command".into(),
+                );
+            };
+            let name = String::from_utf8_lossy(&name);
+            Frame::Integer(i64::from(app.db.index_drop(&name)))
+        }
+        b"SEARCH" => {
+            if args.len() != 3 {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'index|search' command".into(),
+                );
+            }
+            let (Some(name), Some(val)) = (
+                args.get(1).and_then(arg_bulk),
+                args.get(2).and_then(arg_bulk),
+            ) else {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'index|search' command".into(),
+                );
+            };
+            let name = String::from_utf8_lossy(&name);
+            match app.db.index_search(&name, &val) {
+                Some(keys) => Frame::Array(keys.into_iter().map(Frame::Bulk).collect()),
+                None => Frame::Error("ERR no such index".into()),
+            }
+        }
+        b"LIST" => {
+            if args.len() != 1 {
+                return Frame::Error(
+                    "ERR wrong number of arguments for 'index|list' command".into(),
+                );
+            }
+            Frame::Array(
+                app.db
+                    .index_list()
+                    .into_iter()
+                    .map(|n| Frame::Bulk(Bytes::from(n.into_bytes())))
+                    .collect(),
+            )
+        }
+        _ => Frame::Error("ERR unknown subcommand. Try INDEX HELP.".into()),
+    }
 }

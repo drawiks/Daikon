@@ -337,6 +337,17 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
             }
             _ => None,
         },
+        // Index definitions journal canonically (replay backfills content);
+        // SEARCH/LIST are read-only.
+        b"INDEX" => match args.get(1).and_then(as_bulk) {
+            Some(sub)
+                if sub.eq_ignore_ascii_case(b"CREATE") || sub.eq_ignore_ascii_case(b"DROP") =>
+            {
+                encode_array(args, &mut out);
+                Some(out.freeze())
+            }
+            _ => None,
+        },
         // ACL user changes are journaled canonically so AOF replay restores
         // them (Redis persists them via aclfile rewrite; same durability).
         // Only SETUSER/DELUSER mutate; every other subcommand journals nothing.
@@ -492,6 +503,7 @@ pub fn is_mutating(name: &[u8]) -> bool {
             | b"JSON.DEL"
             | b"TS.CREATE"
             | b"TS.ADD"
+            | b"INDEX"
             | b"FLUSHDB"
             | b"FLUSHALL"
     )
