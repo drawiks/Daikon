@@ -15,3 +15,4 @@ serde_json.workspace = true
 bincode.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+instant-distance.workspace = true

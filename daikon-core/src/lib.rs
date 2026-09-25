@@ -63,11 +63,66 @@ impl ZSet {
 
 /// Vector set (Phase 6a): fixed-dimension f32 embeddings by item name.
 /// Flat brute-force similarity; HNSW only if measured latency demands it.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+///
+/// Phase 6a2: lazily built HNSW over L2-normalized embeddings accelerates
+/// bounded top-K queries on large sets (ANN candidates + exact cosine
+/// rerank). The index is a transient cache: excluded from bincode (old RDBs
+/// stay loadable both ways), from WATCH fingerprints, and from memory
+/// accounting; any mutation drops it for lazy rebuild on next search.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Vector {
     pub dim: usize,
     pub items: HashMap<Bytes, Vec<f32>>,
+    #[serde(skip)]
+    hnsw: Option<instant_distance::HnswMap<NormVec, Bytes>>,
 }
+
+impl Clone for Vector {
+    fn clone(&self) -> Self {
+        Self {
+            dim: self.dim,
+            items: self.items.clone(),
+            hnsw: None, // rebuilt lazily; never cloned
+        }
+    }
+}
+
+impl PartialEq for Vector {
+    fn eq(&self, other: &Self) -> bool {
+        self.dim == other.dim && self.items == other.items
+    }
+}
+
+impl std::fmt::Debug for Vector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vector")
+            .field("dim", &self.dim)
+            .field("len", &self.items.len())
+            .finish()
+    }
+}
+
+/// L2-normalized embedding for the HNSW index. Cosine ordering equals
+/// euclidean ordering on unit vectors; distance is 1 - dot (zero-norm
+/// vectors stay zero, distance 1.0 from everything, like `cosine`).
+#[derive(Clone)]
+struct NormVec(Vec<f32>);
+
+impl instant_distance::Point for NormVec {
+    fn distance(&self, other: &Self) -> f32 {
+        1.0 - self
+            .0
+            .iter()
+            .zip(other.0.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f32>()
+    }
+}
+
+/// Sets at/below this size always use the exact flat scan.
+const HNSW_FLAT_LIMIT: usize = 512;
+/// ANN candidates per search; bounded COUNT above this falls back to flat.
+const HNSW_EF: usize = 256;
 
 /// JSON path segment: `.field` / `$["field"]` / `[index]`.
 #[derive(Debug, Clone)]
@@ -2178,7 +2233,6 @@ impl Db {
     }
 
     // ---------- Vectors (Phase 6a, flat brute-force) ----------
-
     /// Cosine similarity in f64 (f32 inputs; zero-norm → 0.0, never NaN).
     fn cosine(a: &[f32], b: &[f32]) -> f64 {
         let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
@@ -2193,6 +2247,59 @@ impl Db {
         } else {
             dot / (na.sqrt() * nb.sqrt())
         }
+    }
+
+    /// L2-normalize for the HNSW index (zero-norm stays zero).
+    fn normalize(emb: &[f32]) -> Vec<f32> {
+        let n: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if n == 0.0 {
+            return vec![0.0; emb.len()];
+        }
+        emb.iter().map(|x| x / n).collect()
+    }
+
+    /// ANN search: HNSW candidates (built lazily, dropped on mutation)
+    /// reranked by exact cosine. Returns None when the request exceeds the
+    /// candidate budget — caller falls back to the exact flat scan.
+    fn vsim_hnsw(
+        vec: &mut Vector,
+        query: &[f32],
+        count: Option<usize>,
+    ) -> Option<Vec<(Bytes, f64)>> {
+        let want = count.unwrap_or(usize::MAX);
+        if want == 0 {
+            return Some(Vec::new());
+        }
+        if want > HNSW_EF {
+            return None;
+        }
+        if vec.hnsw.is_none() {
+            let mut pts = Vec::with_capacity(vec.items.len());
+            let mut vals = Vec::with_capacity(vec.items.len());
+            for (m, e) in &vec.items {
+                pts.push(NormVec(Self::normalize(e)));
+                vals.push(m.clone());
+            }
+            vec.hnsw = Some(
+                instant_distance::Hnsw::<NormVec>::builder()
+                    .ef_search(HNSW_EF)
+                    .build(pts, vals),
+            );
+        }
+        let map = vec.hnsw.as_ref()?;
+        let q = NormVec(Self::normalize(query));
+        let mut search = instant_distance::Search::default();
+        let mut scored: Vec<(Bytes, f64)> = map
+            .search(&q, &mut search)
+            .filter_map(|hit| {
+                vec.items
+                    .get(hit.value)
+                    .map(|e| (hit.value.clone(), Self::cosine(e, query)))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(want.min(scored.len()));
+        Some(scored)
     }
 
     /// VADD: insert or replace items. All vectors must share the key's dim
@@ -2215,6 +2322,7 @@ impl Db {
                 let mut vec = Vector {
                     dim,
                     items: HashMap::with_capacity(pairs.len()),
+                    hnsw: None,
                 };
                 let mut added = 0;
                 for (m, e) in pairs {
@@ -2248,6 +2356,7 @@ impl Db {
                             }
                         }
                     }
+                    vec.hnsw = None; // mutated: lazy rebuild on next search
                     self.used_bytes.fetch_add(delta, Relaxed);
                     Ok(added)
                 }
@@ -2257,6 +2366,8 @@ impl Db {
     }
 
     /// VSIM: top-N items by cosine similarity (count None = all, desc).
+    /// Large sets with a bounded COUNT use the HNSW index (ANN candidates
+    /// + exact rerank); everything else is the exact flat scan.
     pub fn vsim(
         &self,
         key: &[u8],
@@ -2265,12 +2376,17 @@ impl Db {
     ) -> DbResult<Vec<(Bytes, f64)>> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
-        match self.map.get(&key) {
+        match self.map.get_mut(&key) {
             None => Ok(Vec::new()),
-            Some(e) => match &e.value {
+            Some(mut e) => match &mut e.value {
                 Value::Vector(vec) => {
                     if query.len() != vec.dim {
                         return Err(DbError::DimMismatch);
+                    }
+                    if vec.items.len() > HNSW_FLAT_LIMIT {
+                        if let Some(hits) = Self::vsim_hnsw(vec, query, count) {
+                            return Ok(hits);
+                        }
                     }
                     let mut scored: Vec<(Bytes, f64)> = vec
                         .items
@@ -2320,6 +2436,8 @@ impl Db {
                         if old.expires_at.is_some() {
                             self.expires_count.fetch_sub(1, Relaxed);
                         }
+                    } else {
+                        vec.hnsw = None; // mutated: lazy rebuild on next search
                     }
                     Ok(removed)
                 }
@@ -4713,6 +4831,47 @@ mod tests {
         );
         assert!(db.ts_add(k.clone(), -1, 1.0).is_err());
         assert!(db.ts_add(k.clone(), 1, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn vector_hnsw_recall() {
+        let db = db();
+        let k = Bytes::from_static(b"big");
+        let dim = 16;
+        let n = 600; // over HNSW_FLAT_LIMIT
+        let emb = |i: usize| {
+            (0..dim)
+                .map(|j| ((i * 2654435761 + j * 40503) % 1000) as f32 / 1000.0)
+                .collect::<Vec<f32>>()
+        };
+        let pairs: Vec<(Bytes, Vec<f32>)> = (0..n)
+            .map(|i| (Bytes::from(format!("i{i:04}")), emb(i)))
+            .collect();
+        let target = pairs[123].1.clone();
+        db.vadd(k.clone(), pairs).unwrap();
+        // Exact-duplicate query: ANN top-1 is the item itself, exact score.
+        let hits = db.vsim(b"big", &target, Some(1)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, Bytes::from_static(b"i0123"));
+        assert!((hits[0].1 - 1.0).abs() < 1e-6);
+        // Bounded COUNT returns ordered exact-reranked hits.
+        let hits = db.vsim(b"big", &target, Some(5)).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0].0, Bytes::from_static(b"i0123"));
+        // Deleting the top item rebuilds the index; new top differs.
+        db.vdel(b"big", &[Bytes::from_static(b"i0123")]).unwrap();
+        let hits = db.vsim(b"big", &target, Some(1)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_ne!(hits[0].0, Bytes::from_static(b"i0123"));
+        // COUNT beyond the candidate budget falls back to flat (exact).
+        let hits = db.vsim(b"big", &target, Some(300)).unwrap();
+        assert_eq!(hits.len(), 300);
+        assert_eq!(hits[0], db.vsim(b"big", &target, Some(1)).unwrap()[0]);
+        // The transient HNSW cache never hits the wire: an indexed value
+        // round-trips through bincode equal (index skipped both ways).
+        let val = db.get(b"big").unwrap();
+        let back: Value = bincode::deserialize(&bincode::serialize(&val).unwrap()).unwrap();
+        assert_eq!(val, back);
     }
 
     #[test]
