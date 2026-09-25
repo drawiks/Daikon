@@ -461,6 +461,8 @@ pub fn is_mutating(name: &[u8]) -> bool {
             | b"XADD"
             | b"XDEL"
             | b"XTRIM"
+            | b"VADD"
+            | b"VDEL"
             | b"FLUSHDB"
             | b"FLUSHALL"
     )

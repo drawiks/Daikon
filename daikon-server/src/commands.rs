@@ -455,6 +455,11 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("XREAD", 2, None, h!(xread));
         def("XDEL", 2, None, h!(xdel));
         def("XTRIM", 2, None, h!(xtrim));
+        def("VADD", 2, None, h!(vadd));
+        def("VSIM", 2, Some(4), h!(vsim));
+        def("VDEL", 2, None, h!(vdel));
+        def("VDIM", 1, Some(1), h!(vdim));
+        def("VCARD", 1, Some(1), h!(vcard));
         def("SAVE", 0, Some(0), h!(save));
         def("BGSAVE", 0, Some(0), h!(bgsave));
         def("BGREWRITEAOF", 0, Some(0), h!(bgrewriteaof));
@@ -3633,5 +3638,128 @@ fn acl_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>
             vec![Frame::Error("ERR unknown subcommand. Try ACL HELP.".into())],
             vec![],
         ),
+    }
+}
+
+// ---------- Vectors (6a, flat) ----------
+
+/// Raw f32 LE bytes -> embedding. Rejects empty, ragged, and non-finite.
+fn parse_vector(raw: &[u8]) -> Option<Vec<f32>> {
+    if raw.is_empty() || !raw.len().is_multiple_of(4) {
+        return None;
+    }
+    let emb: Vec<f32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    if emb.iter().any(|f| !f.is_finite()) {
+        return None;
+    }
+    Some(emb)
+}
+
+fn vadd(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'vadd' command".into());
+    };
+    let tail = &args[1..];
+    if tail.is_empty() || !tail.len().is_multiple_of(2) {
+        return Frame::Error("ERR syntax error".into());
+    }
+    let mut pairs = Vec::with_capacity(tail.len() / 2);
+    for w in tail.as_chunks::<2>().0 {
+        let (Some(v), Some(m)) = (arg_bulk(&w[0]), arg_bulk(&w[1])) else {
+            return Frame::Error("ERR syntax error".into());
+        };
+        let Some(emb) = parse_vector(&v) else {
+            return Frame::Error("ERR invalid vector (want raw f32 LE bytes)".into());
+        };
+        pairs.push((m, emb));
+    }
+    match app.db.vadd(key, pairs) {
+        Ok(n) => Frame::Integer(n as i64),
+        Err(e) => db_err(e),
+    }
+}
+
+fn vsim(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'vsim' command".into());
+    };
+    let Some(raw) = args.get(1).and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'vsim' command".into());
+    };
+    let Some(query) = parse_vector(&raw) else {
+        return Frame::Error("ERR invalid vector (want raw f32 LE bytes)".into());
+    };
+    let mut count: Option<usize> = None;
+    if args.len() > 2 {
+        let (Some(flag), Some(n)) = (
+            args.get(2).and_then(arg_bulk),
+            args.get(3).and_then(arg_bulk),
+        ) else {
+            return Frame::Error("ERR syntax error".into());
+        };
+        if !flag.eq_ignore_ascii_case(b"COUNT") {
+            return Frame::Error("ERR syntax error".into());
+        }
+        let Some(n) = std::str::from_utf8(&n)
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&n| n >= 0)
+        else {
+            return Frame::Error("ERR value is not an integer or out of range".into());
+        };
+        count = Some(n as usize);
+    }
+    match app.db.vsim(&key, &query, count) {
+        Ok(hits) => Frame::Array(
+            hits.into_iter()
+                .map(|(m, s)| {
+                    Frame::Array(vec![
+                        Frame::Bulk(m),
+                        Frame::Bulk(Bytes::from(daikon_core::format_float(s).into_bytes())),
+                    ])
+                })
+                .collect(),
+        ),
+        Err(e) => db_err(e),
+    }
+}
+
+fn vdel(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'vdel' command".into());
+    };
+    let members: Vec<Bytes> = args[1..].iter().filter_map(arg_bulk).collect();
+    if members.len() + 1 != args.len() {
+        return Frame::Error("ERR wrong number of arguments for 'vdel' command".into());
+    }
+    match app.db.vdel(&key, &members) {
+        Ok(n) => Frame::Integer(n),
+        Err(e) => db_err(e),
+    }
+}
+
+fn vdim(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'vdim' command".into());
+    };
+    match app.db.vdim(&key) {
+        Ok(Some(d)) => Frame::Integer(d as i64),
+        Ok(None) => Frame::Null,
+        Err(e) => db_err(e),
+    }
+}
+
+fn vcard(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'vcard' command".into());
+    };
+    match app.db.vcard(&key) {
+        Ok(n) => Frame::Integer(n as i64),
+        Err(e) => db_err(e),
     }
 }

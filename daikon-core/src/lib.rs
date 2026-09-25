@@ -18,6 +18,8 @@ pub enum Value {
     Hash(HashMap<Bytes, Bytes>),
     ZSet(ZSet),
     Stream(Stream),
+    // Appended last: bincode variant indices 0-6 stay stable for old RDBs.
+    Vector(Vector),
 }
 
 /// Sorted set: member -> score for O(1) score lookup plus an ordered index
@@ -55,6 +57,14 @@ impl ZSet {
     }
 }
 
+/// Vector set (Phase 6a): fixed-dimension f32 embeddings by item name.
+/// Flat brute-force similarity; HNSW only if measured latency demands it.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Vector {
+    pub dim: usize,
+    pub items: HashMap<Bytes, Vec<f32>>,
+}
+
 /// Stream entry id (ms, seq) and field list.
 pub type StreamId = (u64, u64);
 pub type StreamFields = Vec<(Bytes, Bytes)>;
@@ -84,6 +94,7 @@ impl Value {
             Value::Hash(_) => "hash",
             Value::ZSet(_) => "zset",
             Value::Stream(_) => "stream",
+            Value::Vector(_) => "vector",
         }
     }
 
@@ -285,6 +296,8 @@ pub enum DbError {
     NotFloat,
     #[error("ERR bit offset is not an integer or out of range")]
     BitOffset,
+    #[error("ERR vector dimension mismatch")]
+    DimMismatch,
     #[error("{0}")]
     StreamMsg(&'static str),
 }
@@ -572,6 +585,13 @@ impl Db {
                             .sum::<u64>()
                             + 16
                     })
+                    .sum::<u64>()
+            }
+            Value::Vector(v) => {
+                64 + v
+                    .items
+                    .iter()
+                    .map(|(m, e)| m.len() as u64 + e.len() as u64 * 4 + 32)
                     .sum::<u64>()
             }
         }
@@ -2118,6 +2138,183 @@ impl Db {
         }
     }
 
+    // ---------- Vectors (Phase 6a, flat brute-force) ----------
+
+    /// Cosine similarity in f64 (f32 inputs; zero-norm → 0.0, never NaN).
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..a.len() {
+            let (x, y) = (a[i] as f64, b[i] as f64);
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        if na == 0.0 || nb == 0.0 {
+            0.0
+        } else {
+            dot / (na.sqrt() * nb.sqrt())
+        }
+    }
+
+    /// VADD: insert or replace items. All vectors must share the key's dim
+    /// (first write sets it). Returns the number of newly added items.
+    pub fn vadd(&self, key: Bytes, pairs: Vec<(Bytes, Vec<f32>)>) -> DbResult<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        if pairs.iter().any(|(_, e)| e.is_empty()) {
+            return Err(DbError::NotFloat); // mapped to invalid-vector at command layer
+        }
+        self.expire_if_needed(&key);
+        match self.map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let dim = pairs[0].1.len();
+                if pairs.iter().any(|(_, e)| e.len() != dim) {
+                    return Err(DbError::DimMismatch);
+                }
+                let mut vec = Vector {
+                    dim,
+                    items: HashMap::with_capacity(pairs.len()),
+                };
+                let mut added = 0;
+                for (m, e) in pairs {
+                    if vec.items.insert(m, e).is_none() {
+                        added += 1;
+                    }
+                }
+                let est = Self::estimate_value(&Value::Vector(vec.clone()));
+                v.insert(Entry::new(Value::Vector(vec), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
+                Ok(added)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Vector(vec) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let mut added = 0;
+                    let mut delta: u64 = 0;
+                    for (m, e) in pairs {
+                        if e.len() != vec.dim {
+                            return Err(DbError::DimMismatch);
+                        }
+                        match vec.items.get(&m) {
+                            None => {
+                                delta += m.len() as u64 + e.len() as u64 * 4 + 32;
+                                vec.items.insert(m, e);
+                                added += 1;
+                            }
+                            Some(_) => {
+                                vec.items.insert(m, e); // replace: same bytes, no delta
+                            }
+                        }
+                    }
+                    self.used_bytes.fetch_add(delta, Relaxed);
+                    Ok(added)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// VSIM: top-N items by cosine similarity (count None = all, desc).
+    pub fn vsim(
+        &self,
+        key: &[u8],
+        query: &[f32],
+        count: Option<usize>,
+    ) -> DbResult<Vec<(Bytes, f64)>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::Vector(vec) => {
+                    if query.len() != vec.dim {
+                        return Err(DbError::DimMismatch);
+                    }
+                    let mut scored: Vec<(Bytes, f64)> = vec
+                        .items
+                        .iter()
+                        .map(|(m, emb)| (m.clone(), Self::cosine(emb, query)))
+                        .collect();
+                    let n = count.unwrap_or(scored.len()).min(scored.len());
+                    if n < scored.len() {
+                        scored.select_nth_unstable_by(n, |a, b| {
+                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        scored.truncate(n);
+                    }
+                    scored
+                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    Ok(scored)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// VDEL: remove items; empty set removes the key. Returns removed count.
+    pub fn vdel(&self, key: &[u8], members: &[Bytes]) -> DbResult<i64> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Vector(vec) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let mut removed = 0;
+                    let mut freed: u64 = 0;
+                    for m in members {
+                        if let Some(e) = vec.items.remove(m) {
+                            removed += 1;
+                            freed += m.len() as u64 + e.len() as u64 * 4 + 32;
+                        }
+                    }
+                    self.used_bytes.fetch_sub(freed.min(self.used()), Relaxed);
+                    if vec.items.is_empty() {
+                        let old = o.remove();
+                        self.used_bytes.fetch_sub(
+                            (key.len() as u64 + 64 + Self::ENTRY_OVERHEAD).min(self.used()),
+                            Relaxed,
+                        );
+                        if old.expires_at.is_some() {
+                            self.expires_count.fetch_sub(1, Relaxed);
+                        }
+                    }
+                    Ok(removed)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// VDIM: embedding dimension, None for missing keys.
+    pub fn vdim(&self, key: &[u8]) -> DbResult<Option<usize>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::Vector(vec) => Ok(Some(vec.dim)),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// VCARD: item count, 0 for missing keys.
+    pub fn vcard(&self, key: &[u8]) -> DbResult<usize> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(0),
+            Some(e) => match &e.value {
+                Value::Vector(vec) => Ok(vec.items.len()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
     // ---------- Bitmaps (operate on string-kind values) ----------
 
     /// Materialize string-kind value bytes for bitmap ops.
@@ -3003,6 +3200,7 @@ mod tests {
             )])),
             Value::ZSet(ZSet::default()),
             Value::Stream(Stream::default()),
+            Value::Vector(Vector::default()),
         ];
         for (i, v) in containers.into_iter().enumerate() {
             let k = Bytes::from(format!("c{i}"));
@@ -3888,6 +4086,65 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(db.hget(b"h", b"n"), Ok(Some(Bytes::from_static(b"4000"))));
+    }
+
+    #[test]
+    fn vectors_flat() {
+        let db = db();
+        let k = Bytes::from_static(b"v");
+        // Identical -> 1.0, orthogonal -> 0.0, opposite -> -1.0.
+        db.vadd(
+            k.clone(),
+            vec![
+                (Bytes::from_static(b"a"), vec![1.0, 0.0]),
+                (Bytes::from_static(b"b"), vec![0.0, 1.0]),
+                (Bytes::from_static(b"c"), vec![-1.0, 0.0]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(db.vdim(b"v"), Ok(Some(2)));
+        assert_eq!(db.vcard(b"v"), Ok(3));
+        let hits = db.vsim(b"v", &[1.0, 0.0], None).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].0, Bytes::from_static(b"a"));
+        assert!((hits[0].1 - 1.0).abs() < 1e-6);
+        assert!((hits[1].1 - 0.0).abs() < 1e-6);
+        assert!((hits[2].1 + 1.0).abs() < 1e-6);
+        // COUNT truncates to top-N in order.
+        let top = db.vsim(b"v", &[1.0, 0.0], Some(1)).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].0, Bytes::from_static(b"a"));
+        // Dimension mismatch on write and query.
+        assert_eq!(
+            db.vadd(k.clone(), vec![(Bytes::from_static(b"d"), vec![1.0])]),
+            Err(DbError::DimMismatch)
+        );
+        assert_eq!(
+            db.vsim(b"v", &[1.0], None).map(|_| ()),
+            Err(DbError::DimMismatch)
+        );
+        // Replace keeps count; memory accounting moves.
+        let before = db.used();
+        db.vadd(k.clone(), vec![(Bytes::from_static(b"a"), vec![0.5, 0.5])])
+            .unwrap();
+        assert_eq!(db.vcard(b"v"), Ok(3));
+        assert_eq!(db.used(), before);
+        // Deleting all removes the key; wrong type errors.
+        assert_eq!(
+            db.vdel(
+                b"v",
+                &[
+                    Bytes::from_static(b"a"),
+                    Bytes::from_static(b"b"),
+                    Bytes::from_static(b"c")
+                ]
+            ),
+            Ok(3)
+        );
+        assert!(db.get(b"v").is_none());
+        assert_eq!(db.used(), 0);
+        db.set(k.clone(), Value::Int(1), SetOpts::default());
+        assert_eq!(db.vcard(b"v"), Err(DbError::WrongType));
     }
 
     #[test]

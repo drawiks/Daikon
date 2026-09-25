@@ -62,9 +62,20 @@ async fn exec(
     ),
     args: &[&str],
 ) -> Frame {
+    let raws: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
+    exec_bin(conn, &raws).await
+}
+
+async fn exec_bin(
+    conn: &mut (
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+    ),
+    args: &[&[u8]],
+) -> Frame {
     let frame = Frame::Array(
         args.iter()
-            .map(|s| Frame::Bulk(Bytes::copy_from_slice(s.as_bytes())))
+            .map(|s| Frame::Bulk(Bytes::copy_from_slice(s)))
             .collect(),
     );
     let mut out = BytesMut::new();
@@ -2517,4 +2528,153 @@ async fn cluster_moved_two_nodes() {
         s(&exec(&mut a, &["BLPOP", "foo", "0"]).await),
         format!("ERR: MOVED 12182 127.0.0.1:{pb}")
     );
+}
+
+fn f32le(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vector_commands_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+    let mut conn = connect_to(port).await;
+    let (a, b, c) = (f32le(&[1.0, 0.0]), f32le(&[0.0, 1.0]), f32le(&[1.0, 1.0]));
+
+    assert_eq!(
+        int(&exec_bin(&mut conn, &[b"VADD", b"v", &a, b"a", &b, b"b", &c, b"c"]).await),
+        3
+    );
+    assert_eq!(int(&exec(&mut conn, &["VDIM", "v"]).await), 2);
+    assert_eq!(int(&exec(&mut conn, &["VCARD", "v"]).await), 3);
+    assert_eq!(s(&exec(&mut conn, &["TYPE", "v"]).await), "vector");
+
+    // Identical first (1), then diagonal, then orthogonal (0).
+    match exec_bin(&mut conn, &[b"VSIM", b"v", &a]).await {
+        Frame::Array(hits) => {
+            assert_eq!(hits.len(), 3);
+            match &hits[0] {
+                Frame::Array(pair) => {
+                    assert_eq!(pair[0], Frame::Bulk(Bytes::from_static(b"a")));
+                    assert_eq!(pair[1], Frame::Bulk(Bytes::from_static(b"1")));
+                }
+                other => panic!("unexpected pair {other:?}"),
+            }
+            match hits.last().unwrap() {
+                Frame::Array(pair) => {
+                    assert_eq!(pair[0], Frame::Bulk(Bytes::from_static(b"b")));
+                    assert_eq!(pair[1], Frame::Bulk(Bytes::from_static(b"0")));
+                }
+                other => panic!("unexpected pair {other:?}"),
+            }
+        }
+        other => panic!("unexpected VSIM reply {other:?}"),
+    }
+    match exec_bin(&mut conn, &[b"VSIM", b"v", &a, b"COUNT", b"1"]).await {
+        Frame::Array(hits) => assert_eq!(hits.len(), 1),
+        other => panic!("unexpected VSIM reply {other:?}"),
+    }
+
+    // Errors: dim mismatch, ragged bytes, odd args, wrong type.
+    assert_eq!(
+        s(&exec_bin(&mut conn, &[b"VADD", b"v", &f32le(&[1.0]), b"d"]).await),
+        "ERR: ERR vector dimension mismatch"
+    );
+    assert_eq!(
+        s(&exec_bin(&mut conn, &[b"VADD", b"v", b"\x01\x02\x03", b"d"]).await),
+        "ERR: ERR invalid vector (want raw f32 LE bytes)"
+    );
+    assert_eq!(
+        s(&exec_bin(&mut conn, &[b"VADD", b"v", &a]).await),
+        "ERR: ERR syntax error"
+    );
+    assert_eq!(
+        s(&exec_bin(&mut conn, &[b"VSIM", b"v", &f32le(&[1.0, 0.0, 0.0])]).await),
+        "ERR: ERR vector dimension mismatch"
+    );
+    assert_eq!(s(&exec(&mut conn, &["SET", "s", "x"]).await), "OK");
+    assert_eq!(
+        s(&exec_bin(&mut conn, &[b"VADD", b"s", &a, b"a"]).await),
+        "ERR: WRONGTYPE Operation against a key holding the wrong kind of value"
+    );
+    match exec_bin(&mut conn, &[b"VSIM", b"missing", &a]).await {
+        Frame::Array(hits) => assert!(hits.is_empty()),
+        other => panic!("unexpected VSIM reply {other:?}"),
+    }
+
+    // VDEL removes the key when empty.
+    assert_eq!(int(&exec(&mut conn, &["VDEL", "v", "a", "b"]).await), 2);
+    assert_eq!(int(&exec(&mut conn, &["VCARD", "v"]).await), 1);
+    assert_eq!(int(&exec(&mut conn, &["VDEL", "v", "c"]).await), 1);
+    assert_eq!(int(&exec(&mut conn, &["EXISTS", "v"]).await), 0);
+    match exec(&mut conn, &["VDIM", "v"]).await {
+        Frame::Null => {}
+        other => panic!("unexpected VDIM reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vector_aof_restart() {
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: true,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "no".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn = connect_to(port).await;
+    let a = f32le(&[1.0, 0.0]);
+    assert_eq!(
+        int(&exec_bin(&mut conn, &[b"VADD", b"v", &a, b"a"]).await),
+        1
+    );
+    drop(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
+
+    // Restart on the same dir: journaled VADD replays, similarity intact.
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn2 = connect_to(port2).await;
+    assert_eq!(int(&exec(&mut conn2, &["VDIM", "v"]).await), 2);
+    match exec_bin(&mut conn2, &[b"VSIM", b"v", &a]).await {
+        Frame::Array(hits) => assert_eq!(hits.len(), 1),
+        other => panic!("unexpected VSIM reply {other:?}"),
+    }
 }

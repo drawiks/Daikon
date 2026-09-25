@@ -95,6 +95,23 @@ pub fn rewrite_to(db: &Db, tmp: &Path) -> io::Result<RewriteStats> {
                     continue;
                 }
             }
+            Value::Vector(v) => {
+                if v.items.is_empty() {
+                    continue;
+                }
+                let mut items: Vec<Frame> = Vec::with_capacity(v.items.len() * 2 + 2);
+                items.push(Frame::Bulk(Bytes::from_static(b"VADD")));
+                items.push(Frame::Bulk(e.key.clone()));
+                for (m, emb) in &v.items {
+                    let mut raw = Vec::with_capacity(emb.len() * 4);
+                    for f in emb {
+                        raw.extend_from_slice(&f.to_le_bytes());
+                    }
+                    items.push(Frame::Bulk(Bytes::from(raw)));
+                    items.push(Frame::Bulk(m.clone()));
+                }
+                encode_array(&items, &mut buf);
+            }
         }
         if let Some(ttl) = e.ttl_ms {
             // Absolute deadline anchored at rewrite time.
