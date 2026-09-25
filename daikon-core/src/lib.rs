@@ -20,6 +20,8 @@ pub enum Value {
     Stream(Stream),
     // Appended last: bincode variant indices 0-6 stay stable for old RDBs.
     Vector(Vector),
+    // Appended last: indices 0-7 stay stable.
+    Json(serde_json::Value),
 }
 
 /// Sorted set: member -> score for O(1) score lookup plus an ordered index
@@ -65,6 +67,13 @@ pub struct Vector {
     pub items: HashMap<Bytes, Vec<f32>>,
 }
 
+/// JSON path segment: `.field` / `$["field"]` / `[index]`.
+#[derive(Debug, Clone)]
+enum JsonSeg {
+    Field(String),
+    Index(usize),
+}
+
 /// Stream entry id (ms, seq) and field list.
 pub type StreamId = (u64, u64);
 pub type StreamFields = Vec<(Bytes, Bytes)>;
@@ -95,6 +104,7 @@ impl Value {
             Value::ZSet(_) => "zset",
             Value::Stream(_) => "stream",
             Value::Vector(_) => "vector",
+            Value::Json(_) => "json",
         }
     }
 
@@ -594,6 +604,7 @@ impl Db {
                     .map(|(m, e)| m.len() as u64 + e.len() as u64 * 4 + 32)
                     .sum::<u64>()
             }
+            Value::Json(v) => 64 + serde_json::to_vec(v).map(|b| b.len() as u64).unwrap_or(0),
         }
     }
 
@@ -2315,6 +2326,261 @@ impl Db {
         }
     }
 
+    // ---------- JSON (Phase 6b, single-path subset) ----------
+
+    /// Parse `$`, `$.a.b`, `$[0]`, `$.a[0].b`, `$["a b"]`.
+    /// Missing `$` prefix or garbage -> None.
+    fn parse_json_path(path: &[u8]) -> Option<Vec<JsonSeg>> {
+        let s = std::str::from_utf8(path).ok()?;
+        let mut chars = s.chars().peekable();
+        if chars.next() != Some('$') {
+            return None;
+        }
+        let mut segs = Vec::new();
+        while chars.peek().is_some() {
+            match chars.peek() {
+                Some('.') => {
+                    chars.next();
+                    let mut name = String::new();
+                    while let Some(&c) = chars.peek() {
+                        if c == '.' || c == '[' {
+                            break;
+                        }
+                        name.push(c);
+                        chars.next();
+                    }
+                    if name.is_empty() {
+                        return None;
+                    }
+                    segs.push(JsonSeg::Field(name));
+                }
+                Some('[') => {
+                    chars.next();
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        let mut name = String::new();
+                        let mut closed = false;
+                        for c in chars.by_ref() {
+                            if c == '"' {
+                                closed = true;
+                                break;
+                            }
+                            name.push(c);
+                        }
+                        if !closed || chars.next() != Some(']') {
+                            return None;
+                        }
+                        segs.push(JsonSeg::Field(name));
+                    } else {
+                        let mut num = String::new();
+                        while let Some(&c) = chars.peek() {
+                            if c == ']' {
+                                break;
+                            }
+                            num.push(c);
+                            chars.next();
+                        }
+                        if chars.next() != Some(']') {
+                            return None;
+                        }
+                        let idx: usize = num.trim().parse().ok()?;
+                        segs.push(JsonSeg::Index(idx));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(segs)
+    }
+
+    /// Navigate to a value. Empty segs = root itself.
+    fn json_navigate<'a>(
+        doc: &'a serde_json::Value,
+        segs: &[JsonSeg],
+    ) -> Option<&'a serde_json::Value> {
+        let mut cur = doc;
+        for s in segs {
+            cur = match (s, cur) {
+                (JsonSeg::Field(f), serde_json::Value::Object(m)) => m.get(f)?,
+                (JsonSeg::Index(i), serde_json::Value::Array(a)) => a.get(*i)?,
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    /// Navigate mutably, auto-creating intermediate objects (arrays and
+    /// scalars on the way are errors; index OOB is an error).
+    fn json_navigate_mut<'a>(
+        doc: &'a mut serde_json::Value,
+        segs: &[JsonSeg],
+    ) -> Option<&'a mut serde_json::Value> {
+        let mut cur = doc;
+        for s in segs {
+            cur = match (s, cur) {
+                (JsonSeg::Field(f), serde_json::Value::Object(m)) => m
+                    .entry(f.clone())
+                    .or_insert(serde_json::Value::Object(Default::default())),
+                (JsonSeg::Index(i), serde_json::Value::Array(a)) => a.get_mut(*i)?,
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    /// JSON.SET: path `$` replaces/creates the document; nested paths
+    /// auto-create objects. TTL preserved on overwrite.
+    pub fn json_set(&self, key: Bytes, path: &[u8], val: serde_json::Value) -> DbResult<()> {
+        let Some(segs) = Self::parse_json_path(path) else {
+            return Err(DbError::NotInt); // mapped to path-syntax error at command layer
+        };
+        self.expire_if_needed(&key);
+        match self.map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                if !segs.is_empty() {
+                    // Build nested skeleton then set the leaf.
+                    let mut doc = serde_json::Value::Object(Default::default());
+                    let Some(slot) = Self::json_navigate_mut(&mut doc, &segs) else {
+                        return Err(DbError::OutOfRange);
+                    };
+                    *slot = val;
+                    let est = Self::estimate_value(&Value::Json(doc.clone()));
+                    v.insert(Entry::new(Value::Json(doc), None));
+                    self.used_bytes
+                        .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
+                    return Ok(());
+                }
+                let est = Self::estimate_value(&Value::Json(val.clone()));
+                v.insert(Entry::new(Value::Json(val), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
+                Ok(())
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Json(doc) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    if segs.is_empty() {
+                        let old = Self::estimate_value(&Value::Json(doc.clone()));
+                        *doc = val;
+                        let new = Self::estimate_value(&Value::Json(doc.clone()));
+                        self.used_bytes.fetch_add(new, Relaxed);
+                        self.used_bytes.fetch_sub(old.min(self.used()), Relaxed);
+                        return Ok(());
+                    }
+                    let old = Self::estimate_value(&Value::Json(doc.clone()));
+                    // Split leaf off: navigate to parent, then assign.
+                    let (parent_segs, leaf) = segs.split_at(segs.len() - 1);
+                    let Some(parent) = Self::json_navigate_mut(doc, parent_segs) else {
+                        return Err(DbError::OutOfRange);
+                    };
+                    match (leaf.first(), parent) {
+                        (Some(JsonSeg::Field(f)), serde_json::Value::Object(m)) => {
+                            m.insert(f.clone(), val);
+                        }
+                        (Some(JsonSeg::Index(i)), serde_json::Value::Array(a)) => {
+                            if *i >= a.len() {
+                                return Err(DbError::OutOfRange);
+                            }
+                            a[*i] = val;
+                        }
+                        _ => return Err(DbError::OutOfRange),
+                    }
+                    let new = Self::estimate_value(&Value::Json(doc.clone()));
+                    self.used_bytes.fetch_add(new, Relaxed);
+                    self.used_bytes.fetch_sub(old.min(self.used()), Relaxed);
+                    Ok(())
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// JSON.GET: cloned subtree, None for missing key or path.
+    pub fn json_get(&self, key: &[u8], path: &[u8]) -> DbResult<Option<serde_json::Value>> {
+        let Some(segs) = Self::parse_json_path(path) else {
+            return Err(DbError::NotInt);
+        };
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(None),
+            Some(e) => match &e.value {
+                Value::Json(doc) => Ok(Self::json_navigate(doc, &segs).cloned()),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// JSON.DEL: root path removes the key (1); nested removes the member
+    /// (1 if present else 0); missing key is 0.
+    pub fn json_del(&self, key: &[u8], path: &[u8]) -> DbResult<i64> {
+        let Some(segs) = Self::parse_json_path(path) else {
+            return Err(DbError::NotInt);
+        };
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        if segs.is_empty() {
+            return match self.map.entry(key.clone()) {
+                dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
+                dashmap::mapref::entry::Entry::Occupied(o) => {
+                    let (val, had_ttl) = match &o.get().value {
+                        Value::Json(doc) => (doc.clone(), o.get().expires_at.is_some()),
+                        _ => return Err(DbError::WrongType),
+                    };
+                    o.remove();
+                    self.account_remove(&key, &Value::Json(val), had_ttl);
+                    Ok(1)
+                }
+            };
+        }
+        match self.map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(_) => Ok(0),
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Json(doc) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let old = Self::estimate_value(&Value::Json(doc.clone()));
+                    let (parent_segs, leaf) = segs.split_at(segs.len() - 1);
+                    let removed = match Self::json_navigate_mut(doc, parent_segs) {
+                        Some(serde_json::Value::Object(m)) => match leaf.first() {
+                            Some(JsonSeg::Field(f)) => m.remove(f).is_some(),
+                            _ => false,
+                        },
+                        Some(serde_json::Value::Array(a)) => match leaf.first() {
+                            Some(JsonSeg::Index(i)) if *i < a.len() => {
+                                a.remove(*i);
+                                true
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if !removed {
+                        return Ok(0);
+                    }
+                    let new = Self::estimate_value(&Value::Json(doc.clone()));
+                    self.used_bytes.fetch_add(new, Relaxed);
+                    self.used_bytes.fetch_sub(old.min(self.used()), Relaxed);
+                    Ok(1)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// JSON.TYPE: object/array/string/integer/number/boolean/null.
+    pub fn json_type(&self, key: &[u8], path: &[u8]) -> DbResult<Option<&'static str>> {
+        Ok(self.json_get(key, path)?.as_ref().map(|v| match v {
+            serde_json::Value::Object(_) => "object",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Null => "null",
+        }))
+    }
+
     // ---------- Bitmaps (operate on string-kind values) ----------
 
     /// Materialize string-kind value bytes for bitmap ops.
@@ -3201,6 +3467,7 @@ mod tests {
             Value::ZSet(ZSet::default()),
             Value::Stream(Stream::default()),
             Value::Vector(Vector::default()),
+            Value::Json(serde_json::Value::Null),
         ];
         for (i, v) in containers.into_iter().enumerate() {
             let k = Bytes::from(format!("c{i}"));
@@ -4145,6 +4412,60 @@ mod tests {
         assert_eq!(db.used(), 0);
         db.set(k.clone(), Value::Int(1), SetOpts::default());
         assert_eq!(db.vcard(b"v"), Err(DbError::WrongType));
+    }
+
+    #[test]
+    fn json_paths() {
+        let db = db();
+        let k = Bytes::from_static(b"j");
+        let doc = |s: &str| serde_json::from_str(s).unwrap();
+        db.json_set(k.clone(), b"$", doc(r#"{"a":{"b":[1,2,{"c":"x"}]}}"#))
+            .unwrap();
+        // Navigate: fields, indices, quoted fields.
+        assert_eq!(
+            db.json_get(k.as_ref(), b"$.a.b[2].c").unwrap(),
+            Some(doc(r#""x""#))
+        );
+        assert_eq!(db.json_get(k.as_ref(), b"$.a.b[9]").unwrap(), None);
+        assert_eq!(db.json_type(k.as_ref(), b"$").unwrap(), Some("object"));
+        assert_eq!(
+            db.json_type(k.as_ref(), b"$.a.b[0]").unwrap(),
+            Some("integer")
+        );
+        assert_eq!(db.json_type(b"missing", b"$").unwrap(), None);
+        // Nested set auto-creates objects; arrays OOB fail.
+        db.json_set(k.clone(), b"$.a.d.e", doc("42")).unwrap();
+        assert_eq!(
+            db.json_get(k.as_ref(), b"$.a.d.e").unwrap(),
+            Some(doc("42"))
+        );
+        assert_eq!(
+            db.json_set(k.clone(), b"$.a.b[9]", doc("1")).map(|_| ()),
+            Err(DbError::OutOfRange)
+        );
+        // Bad paths and bad roots.
+        assert_eq!(
+            db.json_get(k.as_ref(), b"a.b").map(|_| ()),
+            Err(DbError::NotInt)
+        );
+        db.json_set(k.clone(), b"$", doc("[1]")).unwrap();
+        assert_eq!(
+            db.json_set(k.clone(), b"$.x", doc("1")).map(|_| ()),
+            Err(DbError::OutOfRange)
+        );
+        // Delete nested (1/0), then whole key.
+        db.json_set(k.clone(), b"$", doc(r#"{"a":1}"#)).unwrap();
+        assert_eq!(db.json_del(k.as_ref(), b"$.a").unwrap(), 1);
+        assert_eq!(db.json_del(k.as_ref(), b"$.a").unwrap(), 0);
+        assert_eq!(db.json_del(k.as_ref(), b"$").unwrap(), 1);
+        assert!(db.get(k.as_ref()).is_none());
+        assert_eq!(db.used(), 0);
+        // Wrong type.
+        db.set(k.clone(), Value::Int(1), SetOpts::default());
+        assert_eq!(
+            db.json_get(k.as_ref(), b"$").map(|_| ()),
+            Err(DbError::WrongType)
+        );
     }
 
     #[test]

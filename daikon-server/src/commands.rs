@@ -460,6 +460,10 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("VDEL", 2, None, h!(vdel));
         def("VDIM", 1, Some(1), h!(vdim));
         def("VCARD", 1, Some(1), h!(vcard));
+        def("JSON.SET", 3, Some(3), h!(json_set));
+        def("JSON.GET", 1, Some(2), h!(json_get));
+        def("JSON.DEL", 1, Some(2), h!(json_del));
+        def("JSON.TYPE", 1, Some(2), h!(json_type));
         def("SAVE", 0, Some(0), h!(save));
         def("BGSAVE", 0, Some(0), h!(bgsave));
         def("BGREWRITEAOF", 0, Some(0), h!(bgrewriteaof));
@@ -3761,5 +3765,91 @@ fn vcard(app: &Arc<App>, args: &[Frame]) -> Frame {
     match app.db.vcard(&key) {
         Ok(n) => Frame::Integer(n as i64),
         Err(e) => db_err(e),
+    }
+}
+
+// ---------- JSON (6b, single-path subset) ----------
+
+fn json_path_err(e: daikon_core::DbError) -> Frame {
+    match e {
+        daikon_core::DbError::NotInt => {
+            Frame::Error("ERR invalid JSON path (want $, $.a, $[0])".into())
+        }
+        daikon_core::DbError::OutOfRange => {
+            Frame::Error("ERR path does not exist or cannot be created".into())
+        }
+        other => db_err(other),
+    }
+}
+
+fn json_path_arg(args: &[Frame], cmd: &str) -> Result<Bytes, Frame> {
+    match args.get(1) {
+        None => Ok(Bytes::from_static(b"$")),
+        Some(f) => arg_bulk(f).ok_or_else(|| {
+            Frame::Error(format!("ERR wrong number of arguments for '{cmd}' command"))
+        }),
+    }
+}
+
+fn json_set(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let (Some(key), Some(path), Some(raw)) = (
+        args.first().and_then(arg_bulk),
+        args.get(1).and_then(arg_bulk),
+        args.get(2).and_then(arg_bulk),
+    ) else {
+        return Frame::Error("ERR wrong number of arguments for 'json.set' command".into());
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Frame::Error("ERR invalid JSON".into());
+    };
+    match app.db.json_set(key, &path, val) {
+        Ok(()) => Frame::Simple("OK".into()),
+        Err(e) => json_path_err(e),
+    }
+}
+
+fn json_get(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'json.get' command".into());
+    };
+    let path = match json_path_arg(args, "json.get") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match app.db.json_get(&key, &path) {
+        Ok(Some(v)) => Frame::Bulk(Bytes::from(
+            serde_json::to_vec(&v).unwrap_or_else(|_| b"null".to_vec()),
+        )),
+        Ok(None) => Frame::Null,
+        Err(e) => json_path_err(e),
+    }
+}
+
+fn json_del(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'json.del' command".into());
+    };
+    let path = match json_path_arg(args, "json.del") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match app.db.json_del(&key, &path) {
+        Ok(n) => Frame::Integer(n),
+        Err(e) => json_path_err(e),
+    }
+}
+
+fn json_type(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'json.type' command".into());
+    };
+    let path = match json_path_arg(args, "json.type") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match app.db.json_type(&key, &path) {
+        Ok(Some(t)) => Frame::Bulk(Bytes::from_static(t.as_bytes())),
+        Ok(None) => Frame::Null,
+        Err(e) => json_path_err(e),
     }
 }

@@ -2678,3 +2678,125 @@ async fn vector_aof_restart() {
         other => panic!("unexpected VSIM reply {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_commands_roundtrip() {
+    let (port, _dir) = spawn_server().await;
+    let mut conn = connect_to(port).await;
+
+    assert_eq!(
+        s(&exec(
+            &mut conn,
+            &["JSON.SET", "j", "$", r#"{"a":{"b":[1,2]},"s":"x"}"#]
+        )
+        .await),
+        "OK"
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["JSON.GET", "j", "$.a.b[1]"]).await),
+        Some(b"2".to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["JSON.GET", "j"]).await),
+        Some(br#"{"a":{"b":[1,2]},"s":"x"}"#.to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["JSON.TYPE", "j", "$.a"]).await),
+        Some(b"object".to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["JSON.TYPE", "j", "$.s"]).await),
+        Some(b"string".to_vec())
+    );
+    // Nested set + delete.
+    assert_eq!(
+        s(&exec(&mut conn, &["JSON.SET", "j", "$.a.c", "true"]).await),
+        "OK"
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["JSON.GET", "j", "$.a.c"]).await),
+        Some(b"true".to_vec())
+    );
+    assert_eq!(int(&exec(&mut conn, &["JSON.DEL", "j", "$.a.c"]).await), 1);
+    assert_eq!(int(&exec(&mut conn, &["JSON.DEL", "j", "$.a.c"]).await), 0);
+    assert_eq!(s(&exec(&mut conn, &["TYPE", "j"]).await), "json");
+    // Errors: bad JSON, bad path, missing path -> nil, whole-key delete.
+    assert_eq!(
+        s(&exec(&mut conn, &["JSON.SET", "j", "$", "{oops"]).await),
+        "ERR: ERR invalid JSON"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["JSON.GET", "j", "a.b"]).await),
+        "ERR: ERR invalid JSON path (want $, $.a, $[0])"
+    );
+    match exec(&mut conn, &["JSON.GET", "j", "$.nope"]).await {
+        Frame::Null => {}
+        other => panic!("unexpected reply {other:?}"),
+    }
+    assert_eq!(int(&exec(&mut conn, &["JSON.DEL", "j"]).await), 1);
+    assert_eq!(int(&exec(&mut conn, &["EXISTS", "j"]).await), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_aof_restart() {
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: true,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "no".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn = connect_to(port).await;
+    assert_eq!(
+        s(&exec(&mut conn, &["JSON.SET", "j", "$", r#"{"n":1}"#]).await),
+        "OK"
+    );
+    drop(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
+
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn2 = connect_to(port2).await;
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["JSON.GET", "j", "$.n"]).await),
+        Some(b"1".to_vec())
+    );
+}

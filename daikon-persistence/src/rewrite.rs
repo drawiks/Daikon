@@ -112,6 +112,14 @@ pub fn rewrite_to(db: &Db, tmp: &Path) -> io::Result<RewriteStats> {
                 }
                 encode_array(&items, &mut buf);
             }
+            Value::Json(doc) => {
+                let raw = serde_json::to_vec(doc).unwrap_or_else(|_| b"null".to_vec());
+                cmd(
+                    &mut buf,
+                    "JSON.SET",
+                    &[&e.key, &Bytes::from_static(b"$"), &Bytes::from(raw)],
+                );
+            }
         }
         if let Some(ttl) = e.ttl_ms {
             // Absolute deadline anchored at rewrite time.

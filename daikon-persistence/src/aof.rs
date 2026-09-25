@@ -463,6 +463,8 @@ pub fn is_mutating(name: &[u8]) -> bool {
             | b"XTRIM"
             | b"VADD"
             | b"VDEL"
+            | b"JSON.SET"
+            | b"JSON.DEL"
             | b"FLUSHDB"
             | b"FLUSHALL"
     )
