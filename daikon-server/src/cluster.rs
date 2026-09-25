@@ -223,6 +223,7 @@ fn is_nokey(name: &[u8]) -> bool {
             | b"OBJECT"
             | b"SCAN"
             | b"KEYS"
+            | b"TS.MRANGE"
             | b"RANDOMKEY"
             | b"DBSIZE"
             | b"FLUSHDB"

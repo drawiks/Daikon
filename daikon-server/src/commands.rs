@@ -464,6 +464,10 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("JSON.GET", 1, Some(2), h!(json_get));
         def("JSON.DEL", 1, Some(2), h!(json_del));
         def("JSON.TYPE", 1, Some(2), h!(json_type));
+        def("TS.CREATE", 1, None, h!(ts_create));
+        def("TS.ADD", 3, Some(3), h!(ts_add));
+        def("TS.RANGE", 3, Some(6), h!(ts_range));
+        def("TS.MRANGE", 2, None, h!(ts_mrange));
         def("SAVE", 0, Some(0), h!(save));
         def("BGSAVE", 0, Some(0), h!(bgsave));
         def("BGREWRITEAOF", 0, Some(0), h!(bgrewriteaof));
@@ -3852,4 +3856,199 @@ fn json_type(app: &Arc<App>, args: &[Frame]) -> Frame {
         Ok(None) => Frame::Null,
         Err(e) => json_path_err(e),
     }
+}
+
+// ---------- Time series (6c) ----------
+
+/// "-" / "+" (unbounded) or integer. None = invalid.
+fn ts_bound(b: &Bytes) -> Option<Option<i64>> {
+    if b.as_ref() == b"-" || b.as_ref() == b"+" {
+        return Some(None);
+    }
+    std::str::from_utf8(b)
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .map(Some)
+}
+
+fn ts_agg_flag(args: &[Frame], i: &mut usize) -> Result<Option<(daikon_core::TsAgg, u64)>, Frame> {
+    let Some(flag) = args.get(*i).and_then(arg_bulk) else {
+        return Ok(None);
+    };
+    if !flag.eq_ignore_ascii_case(b"AGGREGATION") {
+        return Err(Frame::Error("ERR syntax error".into()));
+    }
+    let (Some(t), Some(b)) = (
+        args.get(*i + 1).and_then(arg_bulk),
+        args.get(*i + 2).and_then(arg_bulk),
+    ) else {
+        return Err(Frame::Error("ERR syntax error".into()));
+    };
+    let agg = match t.to_ascii_uppercase().as_slice() {
+        b"AVG" => daikon_core::TsAgg::Avg,
+        b"MIN" => daikon_core::TsAgg::Min,
+        b"MAX" => daikon_core::TsAgg::Max,
+        b"SUM" => daikon_core::TsAgg::Sum,
+        b"COUNT" => daikon_core::TsAgg::Count,
+        _ => return Err(Frame::Error("ERR invalid aggregation type".into())),
+    };
+    let Ok(bucket) = std::str::from_utf8(&b).unwrap_or("").trim().parse::<u64>() else {
+        return Err(Frame::Error(
+            "ERR value is not an integer or out of range".into(),
+        ));
+    };
+    if bucket == 0 {
+        return Err(Frame::Error("ERR bucket must be positive".into()));
+    }
+    *i += 3;
+    Ok(Some((agg, bucket)))
+}
+
+fn ts_samples(frames: Vec<(i64, f64)>) -> Frame {
+    Frame::Array(
+        frames
+            .into_iter()
+            .map(|(t, v)| {
+                Frame::Array(vec![
+                    Frame::Integer(t),
+                    Frame::Bulk(Bytes::from(daikon_core::format_float(v).into_bytes())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn ts_create(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(key) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'ts.create' command".into());
+    };
+    let mut labels = Vec::new();
+    if args.len() > 1 {
+        let Some(kw) = args.get(1).and_then(arg_bulk) else {
+            return Frame::Error("ERR syntax error".into());
+        };
+        if !kw.eq_ignore_ascii_case(b"LABELS") {
+            return Frame::Error("ERR syntax error".into());
+        }
+        let tail = &args[2..];
+        if tail.is_empty() || !tail.len().is_multiple_of(2) {
+            return Frame::Error("ERR syntax error".into());
+        }
+        for w in tail.as_chunks::<2>().0 {
+            let (Some(l), Some(v)) = (arg_bulk(&w[0]), arg_bulk(&w[1])) else {
+                return Frame::Error("ERR syntax error".into());
+            };
+            labels.push((l, v));
+        }
+    }
+    match app.db.ts_create(key, labels) {
+        Ok(()) => Frame::Simple("OK".into()),
+        Err(e) => db_err(e),
+    }
+}
+
+fn ts_add(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let (Some(key), Some(ts), Some(val)) = (
+        args.first().and_then(arg_bulk),
+        args.get(1).and_then(arg_bulk),
+        args.get(2).and_then(arg_bulk),
+    ) else {
+        return Frame::Error("ERR wrong number of arguments for 'ts.add' command".into());
+    };
+    let ts = if ts.as_ref() == b"*" {
+        daikon_core::now_ms() as i64
+    } else {
+        let Some(n) = std::str::from_utf8(&ts)
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        else {
+            return Frame::Error("ERR invalid timestamp".into());
+        };
+        n
+    };
+    let Some(val) = std::str::from_utf8(&val)
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+    else {
+        return Frame::Error("ERR value is not a valid float".into());
+    };
+    match app.db.ts_add(key, ts, val) {
+        Ok(t) => Frame::Integer(t),
+        Err(e) => db_err(e),
+    }
+}
+
+fn ts_range(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let (Some(key), Some(from), Some(to)) = (
+        args.first().and_then(arg_bulk),
+        args.get(1).and_then(arg_bulk),
+        args.get(2).and_then(arg_bulk),
+    ) else {
+        return Frame::Error("ERR wrong number of arguments for 'ts.range' command".into());
+    };
+    let (Some(from), Some(to)) = (ts_bound(&from), ts_bound(&to)) else {
+        return Frame::Error("ERR invalid timestamp".into());
+    };
+    let mut i = 3;
+    let agg = match ts_agg_flag(args, &mut i) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if i != args.len() {
+        return Frame::Error("ERR syntax error".into());
+    }
+    match app.db.ts_range(&key, from, to, agg) {
+        Ok(pts) => ts_samples(pts),
+        Err(e) => db_err(e),
+    }
+}
+
+fn ts_mrange(app: &Arc<App>, args: &[Frame]) -> Frame {
+    let (Some(from), Some(to)) = (
+        args.first().and_then(arg_bulk),
+        args.get(1).and_then(arg_bulk),
+    ) else {
+        return Frame::Error("ERR wrong number of arguments for 'ts.mrange' command".into());
+    };
+    let (Some(from), Some(to)) = (ts_bound(&from), ts_bound(&to)) else {
+        return Frame::Error("ERR invalid timestamp".into());
+    };
+    let mut i = 2;
+    let mut filter: Option<(Bytes, Bytes)> = None;
+    let mut agg = None;
+    while i < args.len() {
+        let Some(flag) = args.get(i).and_then(arg_bulk) else {
+            return Frame::Error("ERR syntax error".into());
+        };
+        if flag.eq_ignore_ascii_case(b"FILTER") {
+            if filter.is_some() {
+                return Frame::Error("ERR syntax error".into());
+            }
+            let (Some(l), Some(v)) = (
+                args.get(i + 1).and_then(arg_bulk),
+                args.get(i + 2).and_then(arg_bulk),
+            ) else {
+                return Frame::Error("ERR syntax error".into());
+            };
+            filter = Some((l, v));
+            i += 3;
+        } else if flag.eq_ignore_ascii_case(b"AGGREGATION") {
+            match ts_agg_flag(args, &mut i) {
+                Ok(a) => agg = a,
+                Err(e) => return e,
+            }
+        } else {
+            return Frame::Error("ERR syntax error".into());
+        }
+    }
+    Frame::Array(
+        app.db
+            .ts_mrange(filter, from, to, agg)
+            .into_iter()
+            .map(|(k, pts)| Frame::Array(vec![Frame::Bulk(k), ts_samples(pts)]))
+            .collect(),
+    )
 }

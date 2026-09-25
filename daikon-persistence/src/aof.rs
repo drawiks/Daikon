@@ -312,6 +312,31 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
             }
             Some(out.freeze())
         }
+        // TS.ADD with "*" must absolutize: replay would otherwise stamp a
+        // different server time (same discipline as EXPIRE -> PEXPIREAT).
+        b"TS.ADD" => match (args.get(1), args.get(2), args.get(3)) {
+            (Some(k), Some(t), Some(v)) => {
+                let (Some(k), Some(t), Some(v)) = (as_bulk(k), as_bulk(t), as_bulk(v)) else {
+                    return None;
+                };
+                let stamp = if t.as_ref() == b"*" {
+                    now_ms().to_string().into_bytes()
+                } else {
+                    t.to_vec()
+                };
+                encode_array(
+                    &[
+                        Frame::Bulk(Bytes::from_static(b"TS.ADD")),
+                        Frame::Bulk(k),
+                        Frame::Bulk(Bytes::from(stamp)),
+                        Frame::Bulk(v),
+                    ],
+                    &mut out,
+                );
+                Some(out.freeze())
+            }
+            _ => None,
+        },
         // ACL user changes are journaled canonically so AOF replay restores
         // them (Redis persists them via aclfile rewrite; same durability).
         // Only SETUSER/DELUSER mutate; every other subcommand journals nothing.
@@ -465,6 +490,8 @@ pub fn is_mutating(name: &[u8]) -> bool {
             | b"VDEL"
             | b"JSON.SET"
             | b"JSON.DEL"
+            | b"TS.CREATE"
+            | b"TS.ADD"
             | b"FLUSHDB"
             | b"FLUSHALL"
     )

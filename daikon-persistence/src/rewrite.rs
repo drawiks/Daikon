@@ -120,6 +120,30 @@ pub fn rewrite_to(db: &Db, tmp: &Path) -> io::Result<RewriteStats> {
                     &[&e.key, &Bytes::from_static(b"$"), &Bytes::from(raw)],
                 );
             }
+            Value::Series(s) => {
+                let mut create: Vec<Frame> = Vec::with_capacity(s.labels.len() * 2 + 2);
+                create.push(Frame::Bulk(Bytes::from_static(b"TS.CREATE")));
+                create.push(Frame::Bulk(e.key.clone()));
+                if !s.labels.is_empty() {
+                    create.push(Frame::Bulk(Bytes::from_static(b"LABELS")));
+                    for (l, v) in &s.labels {
+                        create.push(Frame::Bulk(l.clone()));
+                        create.push(Frame::Bulk(v.clone()));
+                    }
+                }
+                encode_array(&create, &mut buf);
+                for (t, v) in &s.points {
+                    cmd(
+                        &mut buf,
+                        "TS.ADD",
+                        &[
+                            &e.key,
+                            &Bytes::from(t.to_string().into_bytes()),
+                            &Bytes::from(format_float(*v).into_bytes()),
+                        ],
+                    );
+                }
+            }
         }
         if let Some(ttl) = e.ttl_ms {
             // Absolute deadline anchored at rewrite time.

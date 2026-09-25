@@ -22,6 +22,8 @@ pub enum Value {
     Vector(Vector),
     // Appended last: indices 0-7 stay stable.
     Json(serde_json::Value),
+    // Appended last: indices 0-8 stay stable.
+    Series(Series),
 }
 
 /// Sorted set: member -> score for O(1) score lookup plus an ordered index
@@ -74,6 +76,24 @@ enum JsonSeg {
     Index(usize),
 }
 
+/// Time series (Phase 6c): timestamp-ms -> sample. Duplicate timestamps
+/// overwrite (last wins); labels are matched by TS.MRANGE FILTER.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Series {
+    pub points: BTreeMap<i64, f64>,
+    pub labels: HashMap<Bytes, Bytes>,
+}
+
+/// Read aggregation for TS.RANGE/TS.MRANGE downsampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TsAgg {
+    Avg,
+    Min,
+    Max,
+    Sum,
+    Count,
+}
+
 /// Stream entry id (ms, seq) and field list.
 pub type StreamId = (u64, u64);
 pub type StreamFields = Vec<(Bytes, Bytes)>;
@@ -105,6 +125,7 @@ impl Value {
             Value::Stream(_) => "stream",
             Value::Vector(_) => "vector",
             Value::Json(_) => "json",
+            Value::Series(_) => "series",
         }
     }
 
@@ -605,6 +626,13 @@ impl Db {
                     .sum::<u64>()
             }
             Value::Json(v) => 64 + serde_json::to_vec(v).map(|b| b.len() as u64).unwrap_or(0),
+            Value::Series(s) => {
+                64 + s.points.len() as u64 * 32
+                    + s.labels
+                        .iter()
+                        .map(|(k, v)| k.len() as u64 + v.len() as u64 + 32)
+                        .sum::<u64>()
+            }
         }
     }
 
@@ -2581,6 +2609,163 @@ impl Db {
         }))
     }
 
+    // ---------- Time series (Phase 6c) ----------
+
+    /// Aggregate one bucket of samples.
+    fn ts_fold(agg: TsAgg, pts: &[(i64, f64)]) -> f64 {
+        match agg {
+            TsAgg::Avg => pts.iter().map(|(_, v)| v).sum::<f64>() / pts.len() as f64,
+            TsAgg::Min => pts.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min),
+            TsAgg::Max => pts
+                .iter()
+                .map(|(_, v)| *v)
+                .fold(f64::NEG_INFINITY, f64::max),
+            TsAgg::Sum => pts.iter().map(|(_, v)| v).sum(),
+            TsAgg::Count => pts.len() as f64,
+        }
+    }
+
+    /// Range scan with optional bucket aggregation (bucket 0 = raw points).
+    /// Buckets align to multiples of `bucket_ms` from 0.
+    fn ts_scan(
+        points: &BTreeMap<i64, f64>,
+        from: Option<i64>,
+        to: Option<i64>,
+        agg: Option<(TsAgg, u64)>,
+    ) -> Vec<(i64, f64)> {
+        let lo = from.unwrap_or(i64::MIN);
+        let hi = to.unwrap_or(i64::MAX);
+        let pts: Vec<(i64, f64)> = points.range(lo..=hi).map(|(&t, &v)| (t, v)).collect();
+        let Some((a, bucket)) = agg else {
+            return pts;
+        };
+        if bucket == 0 || pts.is_empty() {
+            return pts;
+        }
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < pts.len() {
+            let b = (pts[start].0 as u64 / bucket) * bucket;
+            let mut end = start + 1;
+            while end < pts.len() && (pts[end].0 as u64 / bucket) * bucket == b {
+                end += 1;
+            }
+            out.push((b as i64, Self::ts_fold(a, &pts[start..end])));
+            start = end;
+        }
+        out
+    }
+
+    /// TS.CREATE: empty series with labels. Any existing key is an error.
+    pub fn ts_create(&self, key: Bytes, labels: Vec<(Bytes, Bytes)>) -> DbResult<()> {
+        self.expire_if_needed(&key);
+        match self.map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let series = Series {
+                    points: BTreeMap::new(),
+                    labels: labels.into_iter().collect(),
+                };
+                let est = Self::estimate_value(&Value::Series(series.clone()));
+                v.insert(Entry::new(Value::Series(series), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
+                Ok(())
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                Err(DbError::StreamMsg("ERR key already exists"))
+            }
+        }
+    }
+
+    /// TS.ADD: append (overwrite on duplicate ts). Returns the timestamp.
+    /// Negative timestamps and NaN samples are rejected.
+    pub fn ts_add(&self, key: Bytes, ts: i64, val: f64) -> DbResult<i64> {
+        if ts < 0 || !val.is_finite() {
+            return Err(DbError::StreamMsg("ERR invalid timestamp or value"));
+        }
+        self.expire_if_needed(&key);
+        match self.map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut points = BTreeMap::new();
+                points.insert(ts, val);
+                let series = Series {
+                    points,
+                    labels: HashMap::new(),
+                };
+                let est = Self::estimate_value(&Value::Series(series.clone()));
+                v.insert(Entry::new(Value::Series(series), None));
+                self.used_bytes
+                    .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
+                Ok(ts)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
+                Value::Series(s) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    if s.points.insert(ts, val).is_none() {
+                        self.used_bytes.fetch_add(32, Relaxed);
+                    }
+                    Ok(ts)
+                }
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// TS.RANGE: samples in [from, to], aggregated when asked.
+    pub fn ts_range(
+        &self,
+        key: &[u8],
+        from: Option<i64>,
+        to: Option<i64>,
+        agg: Option<(TsAgg, u64)>,
+    ) -> DbResult<Vec<(i64, f64)>> {
+        let key = Bytes::copy_from_slice(key);
+        self.expire_if_needed(&key);
+        match self.map.get(&key) {
+            None => Ok(Vec::new()),
+            Some(e) => match &e.value {
+                Value::Series(s) => Ok(Self::ts_scan(&s.points, from, to, agg)),
+                _ => Err(DbError::WrongType),
+            },
+        }
+    }
+
+    /// TS.MRANGE: (key, samples) for every series whose labels contain the
+    /// filter pair (None = all series). Full scan, no label index.
+    pub fn ts_mrange(
+        &self,
+        filter: Option<(Bytes, Bytes)>,
+        from: Option<i64>,
+        to: Option<i64>,
+        agg: Option<(TsAgg, u64)>,
+    ) -> Vec<(Bytes, Vec<(i64, f64)>)> {
+        let mut out = Vec::new();
+        // Collect keys first: expire_if_needed mutates under &self.
+        let keys: Vec<Bytes> = self
+            .map
+            .iter()
+            .filter(|e| matches!(e.value, Value::Series(_)))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in keys {
+            self.expire_if_needed(&k);
+            let Some(e) = self.map.get(&k) else { continue };
+            let Value::Series(s) = &e.value else { continue };
+            if let Some((ref fl, ref fv)) = filter {
+                if s.labels.get(fl) != Some(fv) {
+                    continue;
+                }
+            }
+            let pts = Self::ts_scan(&s.points, from, to, agg);
+            if !pts.is_empty() {
+                out.push((k, pts));
+            }
+        }
+        out
+    }
+
     // ---------- Bitmaps (operate on string-kind values) ----------
 
     /// Materialize string-kind value bytes for bitmap ops.
@@ -3468,6 +3653,7 @@ mod tests {
             Value::Stream(Stream::default()),
             Value::Vector(Vector::default()),
             Value::Json(serde_json::Value::Null),
+            Value::Series(Series::default()),
         ];
         for (i, v) in containers.into_iter().enumerate() {
             let k = Bytes::from(format!("c{i}"));
@@ -4466,6 +4652,67 @@ mod tests {
             db.json_get(k.as_ref(), b"$").map(|_| ()),
             Err(DbError::WrongType)
         );
+    }
+
+    #[test]
+    fn series_range_agg() {
+        let db = db();
+        let k = Bytes::from_static(b"t");
+        db.ts_create(
+            k.clone(),
+            vec![(Bytes::from_static(b"host"), Bytes::from_static(b"a"))],
+        )
+        .unwrap();
+        assert!(db.ts_create(k.clone(), vec![]).is_err()); // exists
+        for (t, v) in [(0, 1.0), (10, 2.0), (20, 3.0), (70, 4.0)] {
+            assert_eq!(db.ts_add(k.clone(), t, v), Ok(t));
+        }
+        // Raw range.
+        let pts = db.ts_range(b"t", Some(5), Some(70), None).unwrap();
+        assert_eq!(pts, vec![(10, 2.0), (20, 3.0), (70, 4.0)]);
+        // Bucket 60: [0..60) avg(1,2,3)=2, [60..120) = 4.
+        let pts = db
+            .ts_range(b"t", None, None, Some((TsAgg::Avg, 60)))
+            .unwrap();
+        assert_eq!(pts, vec![(0, 2.0), (60, 4.0)]);
+        let pts = db
+            .ts_range(b"t", None, None, Some((TsAgg::Count, 60)))
+            .unwrap();
+        assert_eq!(pts, vec![(0, 3.0), (60, 1.0)]);
+        // Duplicate ts overwrites; memory only grows on new samples.
+        let before = db.used();
+        db.ts_add(k.clone(), 10, 9.0).unwrap();
+        assert_eq!(db.used(), before);
+        assert_eq!(
+            db.ts_range(b"t", Some(10), Some(10), None).unwrap(),
+            vec![(10, 9.0)]
+        );
+        // MRANGE label filter.
+        let k2 = Bytes::from_static(b"u");
+        db.ts_create(
+            k2.clone(),
+            vec![(Bytes::from_static(b"host"), Bytes::from_static(b"b"))],
+        )
+        .unwrap();
+        db.ts_add(k2.clone(), 5, 5.0).unwrap();
+        let all = db.ts_mrange(None, None, None, None);
+        assert_eq!(all.len(), 2);
+        let one = db.ts_mrange(
+            Some((Bytes::from_static(b"host"), Bytes::from_static(b"a"))),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].0, k);
+        // Wrong type + invalid sample.
+        db.set(k2.clone(), Value::Int(1), SetOpts::default());
+        assert_eq!(
+            db.ts_range(b"u", None, None, None).map(|_| ()),
+            Err(DbError::WrongType)
+        );
+        assert!(db.ts_add(k.clone(), -1, 1.0).is_err());
+        assert!(db.ts_add(k.clone(), 1, f64::NAN).is_err());
     }
 
     #[test]
