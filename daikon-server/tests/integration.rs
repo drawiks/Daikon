@@ -3257,3 +3257,147 @@ async fn restore_refuses_with_aof() {
         "ERR: ERR RESTORE requires appendonly no"
     );
 }
+
+fn wat2wasm(src: &str) -> Vec<u8> {
+    wat::parse_str(src).expect("valid wat")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_eval_runs_and_mutates() {
+    let (port, _dir) = spawn_server().await;
+    let mut conn = connect_to(port).await;
+
+    // Module: memory 1 page, "k" at 0, value written by db_set, run() returns 7.
+    let wasm = wat2wasm(
+        r#"(module
+  (import "env" "db_set" (func $db_set (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "k")
+  (data (i32.const 8) "v")
+  (func (export "run") (result i32)
+    (drop (call $db_set (i32.const 0) (i32.const 1) (i32.const 8) (i32.const 1)))
+    (i32.const 7)))"#,
+    );
+    let blob = Bytes::from(wasm);
+    assert_eq!(
+        int(&exec_bin(&mut conn, &[b"EVALWASM", &blob, b"0"]).await),
+        7
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn, &["GET", "k"]).await),
+        Some(b"v".to_vec())
+    );
+
+    // db_get round-trip into guest memory: read "k" and return its length.
+    let wasm = wat2wasm(
+        r#"(module
+  (import "env" "db_get" (func $db_get (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "k")
+  (func (export "run") (result i32)
+    (call $db_get (i32.const 0) (i32.const 1) (i32.const 16) (i32.const 64))))"#,
+    );
+    let blob = Bytes::from(wasm);
+    assert_eq!(
+        int(&exec_bin(&mut conn, &[b"EVALWASM", &blob, b"0"]).await),
+        1
+    );
+
+    // Errors: garbage module, missing export, fuel exhaustion (infinite loop).
+    let bad = s(&exec_bin(&mut conn, &[b"EVALWASM", b"not-wasm", b"0"]).await);
+    assert!(bad.starts_with("ERR: ERR invalid wasm module"), "{bad}");
+    let wasm = wat2wasm(r#"(module (memory (export "memory") 1))"#);
+    let blob = Bytes::from(wasm);
+    assert_eq!(
+        s(&exec_bin(&mut conn, &[b"EVALWASM", &blob, b"0"]).await),
+        "ERR: ERR wasm module must export run() -> i32"
+    );
+    let wasm = wat2wasm(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "run") (result i32)
+    (loop $l (br $l))
+    (i32.const 1)))"#,
+    );
+    let blob = Bytes::from(wasm);
+    let reply = s(&exec_bin(&mut conn, &[b"EVALWASM", &blob, b"0"]).await);
+    assert!(reply.starts_with("ERR: ERR wasm trap"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_effects_are_journaled() {
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: true,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "no".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn = connect_to(port).await;
+    let wasm = wat2wasm(
+        r#"(module
+  (import "env" "db_set" (func $db_set (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "k")
+  (data (i32.const 8) "v")
+  (func (export "run") (result i32)
+    (drop (call $db_set (i32.const 0) (i32.const 1) (i32.const 8) (i32.const 1)))
+    (i32.const 1)))"#,
+    );
+    let blob = Bytes::from(wasm);
+    assert_eq!(
+        int(&exec_bin(&mut conn, &[b"EVALWASM", &blob, b"0"]).await),
+        1
+    );
+    drop(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
+                                                                     // The journal holds the SET effect, not the module.
+    let aof = std::fs::read(dir.path().join("appendonly.aof")).unwrap();
+    assert!(aof.windows(3).any(|w| w == b"SET"));
+
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn2 = connect_to(port2).await;
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["GET", "k"]).await),
+        Some(b"v".to_vec())
+    );
+}

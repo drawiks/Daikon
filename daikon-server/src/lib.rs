@@ -13,3 +13,4 @@ pub mod dispatch;
 pub mod pubsub;
 pub mod scripting;
 pub mod session;
+pub mod wasm;

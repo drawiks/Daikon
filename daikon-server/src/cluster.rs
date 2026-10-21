@@ -163,7 +163,7 @@ fn as_key(f: &Frame) -> Option<&[u8]> {
 pub fn key_slots(name: &[u8], args: &[Frame]) -> Vec<u16> {
     match name {
         // Scripts: EVAL script numkeys key [key ...].
-        b"EVAL" | b"EVALSHA" => {
+        b"EVAL" | b"EVALSHA" | b"EVALWASM" => {
             let n: usize = match args
                 .get(1)
                 .and_then(as_key)

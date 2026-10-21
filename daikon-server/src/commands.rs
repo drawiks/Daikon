@@ -146,7 +146,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
 
     // Scripts run exclusively (atomicity); everything else shares the guard.
     // (EXEC already holds the exclusive guard across its drain.)
-    if matches!(name.as_slice(), b"EVAL" | b"EVALSHA") {
+    if matches!(name.as_slice(), b"EVAL" | b"EVALSHA" | b"EVALWASM") {
         let _guard = app.atomic_lock.write();
         dispatch_frame(app, state, args)
     } else {
@@ -495,6 +495,7 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("CLUSTER", 1, None, h!(cluster_cmd));
         def("EVAL", 2, None, h!(log eval_cmd));
         def("EVALSHA", 2, None, h!(log evalsha_cmd));
+        def("EVALWASM", 2, None, h!(log evalwasm_cmd));
         def(
             "DBSIZE",
             0,
@@ -4241,4 +4242,50 @@ fn newest_backup_at_or_before(dir: &str, ts: u64) -> Option<std::path::PathBuf> 
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// EVALWASM blob numkeys [key ...] [arg ...]. Caller holds the write guard.
+fn evalwasm_cmd(app: &Arc<App>, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
+    let Some(blob) = args.first().and_then(arg_bulk) else {
+        return (
+            vec![Frame::Error(
+                "ERR wrong number of arguments for 'evalwasm' command".into(),
+            )],
+            vec![],
+        );
+    };
+    // numkeys is validated for shape only (the WASM ABI addresses keys
+    // through guest memory, not through a KEYS table).
+    let Some(nk) = args.get(1).and_then(arg_bulk) else {
+        return (
+            vec![Frame::Error(
+                "ERR wrong number of arguments for 'evalwasm' command".into(),
+            )],
+            vec![],
+        );
+    };
+    let Ok(nkeys) = std::str::from_utf8(&nk)
+        .unwrap_or("")
+        .trim()
+        .parse::<usize>()
+    else {
+        return (
+            vec![Frame::Error(
+                "ERR value is not an integer or out of range".into(),
+            )],
+            vec![],
+        );
+    };
+    if args.len() < 2 + nkeys {
+        return (
+            vec![Frame::Error(
+                "ERR wrong number of arguments for 'evalwasm' command".into(),
+            )],
+            vec![],
+        );
+    }
+    match crate::wasm::run_wasm(app, &blob) {
+        Ok((n, logs)) => (vec![Frame::Integer(n as i64)], logs),
+        Err(e) => (vec![Frame::Error(e)], vec![]),
+    }
 }
