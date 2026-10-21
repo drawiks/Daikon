@@ -227,6 +227,7 @@ fn is_nokey(name: &[u8]) -> bool {
             | b"INDEX"
             | b"BACKUP"
             | b"RESTORE"
+            | b"MODULE"
             | b"RANDOMKEY"
             | b"DBSIZE"
             | b"FLUSHDB"

@@ -2,7 +2,7 @@
 
 High-performance Redis-compatible in-memory key-value store written in Rust.
 
-## Status (Phase 4 — Pub/Sub, Transactions, Blocking, Lua)
+## Status (Phase 6 — Unique Features)
 
 - RESP2 protocol: parser + encoder, inline commands, pipelining
 - Sharded concurrent storage (DashMap) with lazy + active expiration
@@ -14,15 +14,25 @@ High-performance Redis-compatible in-memory key-value store written in Rust.
 - Sorted sets: `ZADD` (NX/XX/GT/LT/CH/INCR), `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZCARD`, `ZREM`, `ZINCRBY`, `ZPOPMIN`, `ZPOPMAX`, `ZCOUNT`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`
 - Bitmaps: `SETBIT`, `GETBIT`, `BITCOUNT` (BYTE/BIT), `BITOP`, `BITPOS` (BYTE/BIT)
 - Streams (minimal): `XADD` (explicit/`*`/`ms-*` IDs, MAXLEN/MINID), `XLEN`, `XRANGE`, `XREVRANGE`, `XREAD` (non-blocking, COUNT), `XDEL`, `XTRIM`
-- Persistence: forkless RDB (`SAVE`/`BGSAVE`/`LASTSAVE`, save-points, CRC32 records, corrupt snapshot refuses startup) + AOF (`appendfsync` always/everysec/no, relative TTLs journaled as absolute `PEXPIREAT`, torn tail truncated, `BGREWRITEAOF` + auto-rewrite)
+- Persistence: forkless RDB v2 (`SAVE`/`BGSAVE`/`LASTSAVE`, save-points, CRC32 records, corrupt snapshot refuses startup) + AOF (`appendfsync` always/everysec/no, relative TTLs journaled as absolute `PEXPIREAT`, torn tail truncated, `BGREWRITEAOF` + auto-rewrite)
 - Crash recovery: SIGKILL-tested (201 keys + TTL survive `kill -9` + restart)
 - Concurrency: per-command atomicity via sharded entry guards (no lost
   updates under parallel INCRBY — stress-tested); global RwLock makes
-  `MULTI`/`EXEC` and Lua scripts atomic without a transaction manager
+  `MULTI`/`EXEC` and Lua/WASM scripts atomic without a transaction manager
 - Pub/Sub: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB`, `QUIT`, array-form `PING` in subscribe mode
 - Transactions: `MULTI`, `EXEC` (incl. `EXECABORT` on queue-time errors), `DISCARD`, `WATCH`/`UNWATCH` (fingerprint-based, zero hot-path cost)
 - Blocking: `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BZPOPMIN`, `BZPOPMAX`, `XREAD` with `BLOCK` (missed-wakeup-free registry, empty timeout → nil array like Valkey)
 - Lua 5.4 (vendored): `EVAL`, `EVALSHA`, `SCRIPT LOAD/EXISTS/FLUSH`, `redis.call`/`redis.pcall`, `redis.status_reply`, `KEYS`/`ARGV`, SHA1 auto-cache, instruction budget against infinite loops
+- Observability: `INFO`, `SLOWLOG`, `CLIENT`, `CONFIG`, `SELECT`, `RESET`, `HELLO`, `KEYS`
+- Security: TLS listener (rustls), `AUTH`/`ACL` users, `requirepass`, aclfile, protected mode
+- Cluster (minimal): static slots, `CLUSTER INFO/NODES/SLOTS/SHARDS`, `MOVED`/`CROSSSLOT`
+- **Vector search**: `VADD`/`VSIM`/`VDEL`/`VDIM`/`VCARD` (cosine, HNSW index for large sets, exact rerank)
+- **JSON**: `JSON.SET`/`JSON.GET`/`JSON.DEL`/`JSON.TYPE` (single-path: `$`, `$.a.b`, `$[0]`, `$["a b"]`)
+- **Time-series**: `TS.CREATE`/`TS.ADD`/`TS.RANGE`/`TS.MRANGE` (AVG/MIN/MAX/SUM/COUNT downsampling, label filter)
+- **Secondary indexes**: `INDEX.CREATE`/`DROP`/`SEARCH`/`LIST` (hash field → keys, live-maintained)
+- **PITR**: `BACKUP`/`RESTORE` (named or timestamped, rollback on corrupt file)
+- **WASM**: `EVALWASM` (wasmi, fuel-metered, `env.db_get`/`env.db_set` host ABI)
+- **Modules**: `MODULE LIST` (built-in feature modules), `MODULE LOAD` honestly refused
 - jemalloc, tokio multi-threaded runtime, mold linker
 - Docker image (distroless), CI
 
@@ -97,4 +107,5 @@ printf 'SET key value\r\nGET key\r\n' | nc localhost 6379
 3. ~~Persistence: forkless RDB + AOF~~ (done; deferred: hybrid RDB+AOF manifest, point-in-time BGSAVE, zstd)
 4. ~~Pub/Sub, transactions (MULTI/EXEC), Lua, blocking ops~~ (done; deferred: keyspace notifications, `redis.error_reply`, `redis.replicate_commands`, stream consumer groups)
 5. ~~TLS, ACL, eviction policies~~ (done; deferred: ACL key/channel patterns — users without key rules can access keys, `CONFIG GET requirepass` reports `<set>`), cluster mode (minimal: static sharding with `CLUSTER INFO/NODES/SLOTS/SHARDS` + `MOVED`/`CROSSSLOT`; no gossip/failover/migration, SCAN/KEYS/FLUSH stay node-local)
-6. Unique features: ~~vector search (flat: `VADD`/`VSIM`/`VDEL`/`VDIM`/`VCARD`, cosine brute-force; deferred: HNSW)~~, tiered storage, WASM scripting
+6. ~~Unique features~~ (done: vector search with HNSW, JSON, time-series, secondary indexes, PITR, WASM scripts, modules API. Deferred: HNSW tuning, full JSONPath, series retention, composite indexes, WASI/module cache, tiered storage, Redis Modules C API)
+7. Future: replication (master/replica), tiered storage, multi-shard cluster with gossip

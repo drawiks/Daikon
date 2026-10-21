@@ -3401,3 +3401,35 @@ async fn wasm_effects_are_journaled() {
         Some(b"v".to_vec())
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn module_list_and_honest_load_error() {
+    let (port, _dir) = spawn_server().await;
+    let mut conn = connect_to(port).await;
+
+    match exec(&mut conn, &["MODULE", "LIST"]).await {
+        Frame::Array(mods) => {
+            assert!(mods.len() >= 5);
+            match &mods[0] {
+                Frame::Map(pairs) => {
+                    // Redis 7 shape: map of name/ver/path/args.
+                    assert_eq!(pairs.len(), 4);
+                    assert_eq!(pairs[0].0, Frame::Bulk(Bytes::from_static(b"name")));
+                }
+                other => panic!("unexpected module entry {other:?}"),
+            }
+        }
+        other => panic!("unexpected MODULE LIST reply {other:?}"),
+    }
+    // Dynamic loading is honestly refused, unload names are reported.
+    let err = s(&exec(&mut conn, &["MODULE", "LOAD", "/tmp/x.so"]).await);
+    assert!(err.contains("not supported"), "{err}");
+    assert_eq!(
+        s(&exec(&mut conn, &["MODULE", "UNLOAD", "vector"]).await),
+        "ERR: ERR no such module with name 'vector'"
+    );
+    assert_eq!(
+        s(&exec(&mut conn, &["MODULE", "FOO"]).await),
+        "ERR: ERR unknown subcommand. Try MODULE HELP."
+    );
+}

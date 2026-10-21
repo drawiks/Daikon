@@ -527,6 +527,7 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
                 (vec![Frame::Array(vec![])], vec![])
             }) as Handler;
         def("COMMAND", 0, None, stub);
+        def("MODULE", 1, None, h!(module_cmd));
         m
     });
 
@@ -4287,5 +4288,67 @@ fn evalwasm_cmd(app: &Arc<App>, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
     match crate::wasm::run_wasm(app, &blob) {
         Ok((n, logs)) => (vec![Frame::Integer(n as i64)], logs),
         Err(e) => (vec![Frame::Error(e)], vec![]),
+    }
+}
+
+// ---------- Modules API (6g, minimal subset) ----------
+
+/// Built-in feature modules: the Phase 6 data types, each a "module" in
+/// the Redis MODULE LIST sense. Dynamic .so loading is not supported in
+/// this build (honest error, no fake load).
+fn builtin_modules() -> Vec<(&'static str, u64)> {
+    vec![
+        ("vector", 1),
+        ("json", 1),
+        ("timeseries", 1),
+        ("index", 1),
+        ("wasm", 1),
+    ]
+}
+
+fn module_cmd(_app: &Arc<App>, args: &[Frame]) -> Frame {
+    let Some(sub) = args.first().and_then(arg_bulk) else {
+        return Frame::Error("ERR wrong number of arguments for 'module' command".into());
+    };
+    match sub.to_ascii_uppercase().as_slice() {
+        b"LIST" => Frame::Array(
+            builtin_modules()
+                .into_iter()
+                .map(|(name, ver)| {
+                    Frame::Map(vec![
+                        (
+                            Frame::Bulk(Bytes::from_static(b"name")),
+                            Frame::Bulk(Bytes::from(name.as_bytes())),
+                        ),
+                        (
+                            Frame::Bulk(Bytes::from_static(b"ver")),
+                            Frame::Integer(ver as i64),
+                        ),
+                        (
+                            Frame::Bulk(Bytes::from_static(b"path")),
+                            Frame::Bulk(Bytes::from_static(b"built-in")),
+                        ),
+                        (
+                            Frame::Bulk(Bytes::from_static(b"args")),
+                            Frame::Array(vec![]),
+                        ),
+                    ])
+                })
+                .collect(),
+        ),
+        b"LOAD" => Frame::Error(
+            "ERR module loading from shared objects is not supported in this build \
+             (built-in modules are listed by MODULE LIST)"
+                .into(),
+        ),
+        b"UNLOAD" => {
+            let name = args
+                .get(1)
+                .and_then(arg_bulk)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            Frame::Error(format!("ERR no such module with name '{name}'"))
+        }
+        _ => Frame::Error("ERR unknown subcommand. Try MODULE HELP.".into()),
     }
 }
