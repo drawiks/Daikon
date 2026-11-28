@@ -240,10 +240,10 @@ where
     let args: Vec<Frame> = items[1..].to_vec();
     let upper = cmd.to_ascii_uppercase();
     // Cluster slot gate (blocking commands bypass the normal dispatch path).
-    if let Some(cl) = app.cluster.as_ref() {
-        if let Some(err) = crate::cluster::gate(cl, &upper, &args) {
-            return Ok(BlockOut::Done(vec![err], Vec::new()));
-        }
+    if let Some(cl) = app.cluster.as_ref()
+        && let Some(err) = crate::cluster::gate(cl, &upper, &args)
+    {
+        return Ok(BlockOut::Done(vec![err], Vec::new()));
     }
     match upper.as_slice() {
         b"BLPOP" => blpop(app, state, rd, parser, &args, true).await,

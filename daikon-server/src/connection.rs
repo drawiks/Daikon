@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::pubsub::{PushKind, PushMsg};
 use crate::session::ConnState;
 use bytes::BytesMut;
-use daikon_protocol::{encode, Frame, Parser};
+use daikon_protocol::{Frame, Parser, encode};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite}; // trait scope for generic split/read_buf
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

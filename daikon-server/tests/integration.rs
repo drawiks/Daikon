@@ -1,7 +1,7 @@
 //! Integration tests: real TCP server + RESP client roundtrips.
 
 use bytes::{Bytes, BytesMut};
-use daikon_protocol::{encode, Frame, Parser};
+use daikon_protocol::{Frame, Parser, encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -717,8 +717,12 @@ async fn stream_commands_roundtrip() {
     assert_eq!(int(&exec(&mut conn, &["XLEN", "s"]).await), 2);
     assert_eq!(int(&exec(&mut conn, &["XLEN", "missing"]).await), 0);
     // ordering + 0-0 enforced
-    assert!(s(&exec(&mut conn, &["XADD", "s", "0-0", "f", "v"]).await).contains("greater than 0-0"));
-    assert!(s(&exec(&mut conn, &["XADD", "s", "1-1", "f", "v"]).await).contains("equal or smaller"));
+    assert!(
+        s(&exec(&mut conn, &["XADD", "s", "0-0", "f", "v"]).await).contains("greater than 0-0")
+    );
+    assert!(
+        s(&exec(&mut conn, &["XADD", "s", "1-1", "f", "v"]).await).contains("equal or smaller")
+    );
     // ms-auto seq bump
     assert_eq!(
         bulk(&exec(&mut conn, &["XADD", "s", "1-*", "f", "v"]).await),
@@ -1680,15 +1684,17 @@ async fn lua_scripting_roundtrip() {
     assert_eq!(bulk(&c.cmd(&["EVAL", "return nil", "0"]).await), None);
 
     // redis.pcall captures errors as {err=...}, which converts to an error reply.
-    assert!(s(&c
-        .cmd(&["EVAL", "return redis.pcall('INCR', 'sk')", "0"])
-        .await)
-    .contains("not an integer"));
+    assert!(
+        s(&c.cmd(&["EVAL", "return redis.pcall('INCR', 'sk')", "0"])
+            .await)
+        .contains("not an integer")
+    );
     // redis.call raises: script fails with error.
-    assert!(s(&c
-        .cmd(&["EVAL", "return redis.call('INCR', 'sk')", "0"])
-        .await)
-    .starts_with("ERR:"));
+    assert!(
+        s(&c.cmd(&["EVAL", "return redis.call('INCR', 'sk')", "0"])
+            .await)
+        .starts_with("ERR:")
+    );
 
     // status_reply helper.
     assert_eq!(
@@ -1698,10 +1704,13 @@ async fn lua_scripting_roundtrip() {
     );
 
     // EVALSHA / NOSCRIPT / SCRIPT LOAD / EXISTS / FLUSH.
-    assert!(s(&c
-        .cmd(&["EVALSHA", "0000000000000000000000000000000000000000", "0"])
-        .await)
-    .contains("NOSCRIPT"));
+    assert!(
+        s(
+            &c.cmd(&["EVALSHA", "0000000000000000000000000000000000000000", "0"])
+                .await
+        )
+        .contains("NOSCRIPT")
+    );
     assert_eq!(
         bulk(&c.cmd(&["SCRIPT", "LOAD", "return 1"]).await),
         Some(b"e0e1f9fabfc9d4800c877a703b823ac0578ff8db".to_vec())
@@ -1733,10 +1742,13 @@ async fn lua_scripting_roundtrip() {
         vec![1, 0]
     );
     assert_eq!(s(&c.cmd(&["SCRIPT", "FLUSH"]).await), "OK");
-    assert!(s(&c
-        .cmd(&["EVALSHA", "59b6ab2fbe0ee4b25733de0f62e6cda4899ef8e9", "0"])
-        .await)
-    .contains("NOSCRIPT"));
+    assert!(
+        s(
+            &c.cmd(&["EVALSHA", "59b6ab2fbe0ee4b25733de0f62e6cda4899ef8e9", "0"])
+                .await
+        )
+        .contains("NOSCRIPT")
+    );
 
     // Arity errors.
     assert!(s(&c.cmd(&["EVAL", "return 1"]).await).starts_with("ERR"));
@@ -2948,11 +2960,12 @@ async fn timeseries_aof_restart() {
     let stamped = int(&exec(&mut conn, &["TS.ADD", "t", "*", "2.5"]).await);
     drop(conn);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
-                                                                     // Journal holds the absolutized stamp, not "*".
+    // Journal holds the absolutized stamp, not "*".
     let aof = std::fs::read(dir.path().join("appendonly.aof")).unwrap();
-    assert!(aof
-        .windows(stamped.to_string().len())
-        .any(|w| w == stamped.to_string().as_bytes()));
+    assert!(
+        aof.windows(stamped.to_string().len())
+            .any(|w| w == stamped.to_string().as_bytes())
+    );
 
     let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port2: u16 = listener2.local_addr().unwrap().port();
@@ -3385,7 +3398,7 @@ async fn wasm_effects_are_journaled() {
     );
     drop(conn);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await; // writer flush
-                                                                     // The journal holds the SET effect, not the module.
+    // The journal holds the SET effect, not the module.
     let aof = std::fs::read(dir.path().join("appendonly.aof")).unwrap();
     assert!(aof.windows(3).any(|w| w == b"SET"));
 

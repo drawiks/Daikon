@@ -8,7 +8,7 @@
 //!   succeeds (no phantom commits, no lost commits).
 
 use bytes::{Bytes, BytesMut};
-use daikon_protocol::{encode, Frame, Parser};
+use daikon_protocol::{Frame, Parser, encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

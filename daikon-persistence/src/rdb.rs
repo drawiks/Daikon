@@ -92,10 +92,10 @@ pub fn save(db: &Db, path: &Path) -> RdbResult<SaveStats> {
         w.get_ref().sync_all()?;
     }
     // Best-effort dir fsync so the rename itself survives a crash.
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
     }
     std::fs::rename(&tmp, path)?;
     Ok(SaveStats {

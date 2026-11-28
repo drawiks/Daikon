@@ -236,15 +236,12 @@ fn lua_to_frame(v: LuaValue) -> Result<Frame, mlua::Error> {
             }
             Ok(Frame::Array(out))
         }
-        LuaValue::UserData(ud) => {
-            if let Ok(s) = ud.borrow::<StatusReply>() {
-                Ok(Frame::Simple(s.0.clone()))
-            } else {
-                Err(mlua::Error::RuntimeError(
-                    "Script attempted to return unsupported userdata".into(),
-                ))
-            }
-        }
+        LuaValue::UserData(ud) => match ud.borrow::<StatusReply>() {
+            Ok(s) => Ok(Frame::Simple(s.0.clone())),
+            Err(_) => Err(mlua::Error::RuntimeError(
+                "Script attempted to return unsupported userdata".into(),
+            )),
+        },
         other => Err(mlua::Error::RuntimeError(format!(
             "Script attempted to return unsupported type {other:?}"
         ))),

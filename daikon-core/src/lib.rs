@@ -312,11 +312,7 @@ fn fast_rand(bound: u64) -> u64 {
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
-    if bound == 0 {
-        0
-    } else {
-        x % bound
-    }
+    if bound == 0 { 0 } else { x % bound }
 }
 
 /// Eviction policy selector (subset of Redis maxmemory-policy).
@@ -515,11 +511,7 @@ fn set_bit_at(buf: &mut [u8], offset: u64, on: bool) {
 
 /// Normalize a possibly-negative bound against length (LRANGE-style clamp).
 fn norm_bound(idx: i64, total: i64) -> i64 {
-    if idx < 0 {
-        (total + idx).max(0)
-    } else {
-        idx
-    }
+    if idx < 0 { (total + idx).max(0) } else { idx }
 }
 /// XADD ID argument: explicit, ms with auto-seq, or fully auto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,12 +565,12 @@ fn resolve_id(id: NewId, top: Option<(u64, u64)>) -> DbResult<(u64, u64)> {
             }
         }
     };
-    if let Some(t) = top {
-        if new_id <= t {
-            return Err(DbError::StreamMsg(
-                "ERR The ID specified in XADD is equal or smaller than the target stream top item",
-            ));
-        }
+    if let Some(t) = top
+        && new_id <= t
+    {
+        return Err(DbError::StreamMsg(
+            "ERR The ID specified in XADD is equal or smaller than the target stream top item",
+        ));
     }
     Ok(new_id)
 }
@@ -612,10 +604,9 @@ fn apply_trim(s: &mut Stream, trim: Option<StreamTrim>) -> u64 {
         }
         Some(StreamTrim::MinId(ms, seq)) => {
             while s.entries.keys().next().is_some_and(|k| *k < (ms, seq)) {
-                if let Some((_, f)) = s.entries.pop_first() {
-                    freed += entry_bytes(&f);
-                } else {
-                    break;
+                match s.entries.pop_first() {
+                    Some((_, f)) => freed += entry_bytes(&f),
+                    None => break,
                 }
             }
         }
@@ -1412,12 +1403,12 @@ impl Db {
             if idx.field != *field {
                 continue;
             }
-            if let Some(o) = old {
-                if let Some(set) = idx.map.get_mut(o) {
-                    set.remove(key);
-                    if set.is_empty() {
-                        idx.map.remove(o);
-                    }
+            if let Some(o) = old
+                && let Some(set) = idx.map.get_mut(o)
+            {
+                set.remove(key);
+                if set.is_empty() {
+                    idx.map.remove(o);
                 }
             }
             if let Some(n) = new {
@@ -1436,12 +1427,12 @@ impl Db {
         }
         for mut idx in self.indexes.iter_mut() {
             let fv = h.get(&idx.field).cloned();
-            if let Some(fv) = fv {
-                if let Some(set) = idx.map.get_mut(&fv) {
-                    set.remove(key);
-                    if set.is_empty() {
-                        idx.map.remove(&fv);
-                    }
+            if let Some(fv) = fv
+                && let Some(set) = idx.map.get_mut(&fv)
+            {
+                set.remove(key);
+                if set.is_empty() {
+                    idx.map.remove(&fv);
                 }
             }
         }
@@ -1472,10 +1463,10 @@ impl Db {
             .collect();
         for k in keys {
             self.expire_if_needed(&k);
-            if let Some(Value::Hash(h)) = self.map.get(&k).map(|e| e.value.clone()) {
-                if let Some(fv) = h.get(&field) {
-                    self.index_membership(&k, &field, None, Some(fv));
-                }
+            if let Some(Value::Hash(h)) = self.map.get(&k).map(|e| e.value.clone())
+                && let Some(fv) = h.get(&field)
+            {
+                self.index_membership(&k, &field, None, Some(fv));
             }
         }
         true
@@ -2643,10 +2634,10 @@ impl Db {
                     if query.len() != vec.dim {
                         return Err(DbError::DimMismatch);
                     }
-                    if vec.items.len() > HNSW_FLAT_LIMIT {
-                        if let Some(hits) = Self::vsim_hnsw(vec, query, count) {
-                            return Ok(hits);
-                        }
+                    if vec.items.len() > HNSW_FLAT_LIMIT
+                        && let Some(hits) = Self::vsim_hnsw(vec, query, count)
+                    {
+                        return Ok(hits);
                     }
                     let mut scored: Vec<(Bytes, f64)> = vec
                         .items
@@ -3141,10 +3132,10 @@ impl Db {
             self.expire_if_needed(&k);
             let Some(e) = self.map.get(&k) else { continue };
             let Value::Series(s) = &e.value else { continue };
-            if let Some((ref fl, ref fv)) = filter {
-                if s.labels.get(fl) != Some(fv) {
-                    continue;
-                }
+            if let Some((ref fl, ref fv)) = filter
+                && s.labels.get(fl) != Some(fv)
+            {
+                continue;
             }
             let pts = Self::ts_scan(&s.points, from, to, agg);
             if !pts.is_empty() {
@@ -3715,14 +3706,14 @@ impl Db {
             }
             checked += 1;
             // Re-check: entry may have been deleted, overwritten, or TTL cleared/pushed.
-            if let Some(e) = self.map.get(&key) {
-                if e.expires_at == Some(deadline) {
-                    drop(e);
-                    if let Some((_, old)) = self.map.remove(&key) {
-                        self.account_remove(&key, &old.value, true);
-                    }
-                    removed += 1;
+            if let Some(e) = self.map.get(&key)
+                && e.expires_at == Some(deadline)
+            {
+                drop(e);
+                if let Some((_, old)) = self.map.remove(&key) {
+                    self.account_remove(&key, &old.value, true);
                 }
+                removed += 1;
             }
         }
         (checked, removed)
@@ -4360,10 +4351,11 @@ mod tests {
             .collect();
         assert_eq!(d, vec![b("1")]);
         // missing keys = empty sets; inter with missing = empty
-        assert!(db
-            .set_op(&[b("a"), b("nope")], SetOp::Inter)
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.set_op(&[b("a"), b("nope")], SetOp::Inter)
+                .unwrap()
+                .is_empty()
+        );
         let u = db
             .set_op(&[b("nope"), b("also-nope")], SetOp::Union)
             .unwrap();
@@ -4460,7 +4452,7 @@ mod tests {
         );
         assert_eq!(db.zscore(b"z", b"b"), Ok(Some(100.0))); // raised
         assert_eq!(db.zscore(b"z", b"a"), Ok(Some(9.0))); // not lowered
-                                                          // NaN rejected
+        // NaN rejected
         assert!(matches!(
             db.zadd(b("z"), vec![(f64::NAN, b("x"))], zo()),
             Err(DbError::NotFloat)
@@ -4594,7 +4586,7 @@ mod tests {
         assert_eq!(db.getbit(b"b", 7), Ok(true));
         assert_eq!(db.getbit(b"b", 0), Ok(false));
         assert_eq!(db.setbit(b("b"), 7, true), Ok(true)); // prev was set
-                                                          // bit 0 = MSB
+        // bit 0 = MSB
         db.setbit(b("b"), 0, true).unwrap();
         assert_eq!(db.get(b"b"), Some(Value::Str(Bytes::from_static(b"\x81"))));
         // beyond length reads as 0; missing key reads as 0

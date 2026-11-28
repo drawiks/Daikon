@@ -2,8 +2,8 @@
 //! # ponytail: tokio per-connection tasks over one shared Db; thread-per-core pinned shards in Phase 2
 
 use crate::config::Config;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
@@ -547,17 +547,17 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
                     let base = app.aof_base_size.load(Ordering::Relaxed);
                     let min = app.cfg.auto_aof_rewrite_min_size;
                     let pct = app.cfg.auto_aof_rewrite_percentage;
-                    if min > 0 {
-                        if let Ok(meta) = std::fs::metadata(app.cfg.aof_path()) {
-                            let cur = meta.len();
-                            let grown = if base == 0 {
-                                cur >= min
-                            } else {
-                                cur >= min && cur * 100 >= base * (100 + pct)
-                            };
-                            if grown && cur > base && app.start_bgrewrite() {
-                                tracing::info!("auto BGREWRITEAOF triggered");
-                            }
+                    if min > 0
+                        && let Ok(meta) = std::fs::metadata(app.cfg.aof_path())
+                    {
+                        let cur = meta.len();
+                        let grown = if base == 0 {
+                            cur >= min
+                        } else {
+                            cur >= min && cur * 100 >= base * (100 + pct)
+                        };
+                        if grown && cur > base && app.start_bgrewrite() {
+                            tracing::info!("auto BGREWRITEAOF triggered");
                         }
                     }
                 }

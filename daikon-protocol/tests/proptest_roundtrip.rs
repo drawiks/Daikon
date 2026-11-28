@@ -4,7 +4,7 @@
 //! and the parser never panics on arbitrary input bytes.
 
 use bytes::{Bytes, BytesMut};
-use daikon_protocol::{encode, Frame, Parser};
+use daikon_protocol::{Frame, Parser, encode};
 use proptest::prelude::*;
 
 fn arb_leaf() -> impl Strategy<Value = Frame> {

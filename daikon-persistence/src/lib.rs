@@ -14,6 +14,6 @@ pub mod aof;
 pub mod rdb;
 pub mod rewrite;
 
-pub use aof::{is_mutating, read_commands, translate, AofHandle, FsyncPolicy, ReplayStats};
-pub use rdb::{load, save, LoadStats, RdbError, SaveStats, RDB_VERSION};
-pub use rewrite::{rewrite_to, RewriteStats};
+pub use aof::{AofHandle, FsyncPolicy, ReplayStats, is_mutating, read_commands, translate};
+pub use rdb::{LoadStats, RDB_VERSION, RdbError, SaveStats, load, save};
+pub use rewrite::{RewriteStats, rewrite_to};

@@ -248,11 +248,7 @@ fn match_class(pat: &[u8], c: u8) -> Option<usize> {
         return None; // unterminated class
     }
     i += 1; // skip ']'
-    if matched != negated {
-        Some(i)
-    } else {
-        None
-    }
+    if matched != negated { Some(i) } else { None }
 }
 
 #[cfg(test)]

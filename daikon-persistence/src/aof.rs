@@ -9,7 +9,7 @@
 
 use bytes::{Bytes, BytesMut};
 use daikon_core::now_ms;
-use daikon_protocol::{encode_array, Frame, Parser};
+use daikon_protocol::{Frame, Parser, encode_array};
 use std::io;
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -521,7 +521,7 @@ pub struct ReplayStats {
 pub fn read_commands(path: &Path) -> io::Result<(Vec<Vec<Frame>>, ReplayStats)> {
     let data = match std::fs::read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), ReplayStats::default()))
+            return Ok((Vec::new(), ReplayStats::default()));
         }
         Err(e) => return Err(e),
         Ok(d) => d,

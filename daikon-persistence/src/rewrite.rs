@@ -5,8 +5,8 @@
 //! coordinates the writer swap (see `AofHandle::prepare_swap/resume_swap`).
 
 use bytes::{Bytes, BytesMut};
-use daikon_core::{format_float, now_ms, Db, Value};
-use daikon_protocol::{encode_array, Frame};
+use daikon_core::{Db, Value, format_float, now_ms};
+use daikon_protocol::{Frame, encode_array};
 use std::io::{self, Write};
 use std::path::Path;
 

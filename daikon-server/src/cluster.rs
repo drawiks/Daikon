@@ -39,10 +39,10 @@ pub fn slot(key: &[u8]) -> u16 {
     let mut tag: Option<&[u8]> = None;
     if let Some(open) = key.iter().position(|&c| c == b'{') {
         let rest = &key[open + 1..];
-        if let Some(end) = rest.iter().position(|&c| c == b'}') {
-            if end > 0 {
-                tag = Some(&rest[..end]);
-            }
+        if let Some(end) = rest.iter().position(|&c| c == b'}')
+            && end > 0
+        {
+            tag = Some(&rest[..end]);
         }
     }
     crc16(tag.unwrap_or(key)) % SLOT_COUNT

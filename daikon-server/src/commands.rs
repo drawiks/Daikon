@@ -281,10 +281,10 @@ pub(crate) fn dispatch_frame(
     logs.extend(evict_logs);
     // AOF journal: handler-provided chunks (EVAL effects) plus the standard
     // translation for mutating commands.
-    if let Some(r) = replies.first() {
-        if let Some(b) = daikon_persistence::translate(&args, r) {
-            logs.push(b);
-        }
+    if let Some(r) = replies.first()
+        && let Some(b) = daikon_persistence::translate(&args, r)
+    {
+        logs.push(b);
     }
     (replies, logs)
 }
@@ -318,7 +318,7 @@ macro_rules! h {
             (vec![$f(app, a)], vec![])
         }) as Handler
     };
-    ($f:ident, $($flag:expr),+) => {
+    ($f:ident, $($flag:expr_2021),+) => {
         (|app: &Arc<App>, _st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
             (vec![$f(app, a, $($flag),+)], vec![])
         }) as Handler
@@ -328,7 +328,7 @@ macro_rules! h {
             ($f(app, st, a), vec![])
         }) as Handler
     };
-    (state $f:ident, $($flag:expr),+) => {
+    (state $f:ident, $($flag:expr_2021),+) => {
         (|app: &Arc<App>, st: &mut ConnState, a: &[Frame]| -> (Vec<Frame>, Vec<Bytes>) {
             (vec![$f(app, st, a, $($flag),+)], vec![])
         }) as Handler
@@ -1652,11 +1652,7 @@ fn set_op_store(app: &Arc<App>, args: &[Frame], op: daikon_core::SetOp) -> Frame
 
 pub(crate) fn parse_score(b: &Bytes) -> Option<f64> {
     let s = std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok()?;
-    if s.is_nan() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_nan() { None } else { Some(s) }
 }
 
 /// Score bound: "-inf", "+inf"/"inf", plain float, "(x" exclusive.
@@ -1671,11 +1667,7 @@ fn parse_score_bound(b: &Bytes) -> Option<(f64, bool)> {
         "-inf" => f64::NEG_INFINITY,
         x => x.parse::<f64>().ok()?,
     };
-    if v.is_nan() {
-        None
-    } else {
-        Some((v, excl))
-    }
+    if v.is_nan() { None } else { Some((v, excl)) }
 }
 
 fn withscores_frame(pairs: Vec<(Bytes, f64)>, withscores: bool) -> Frame {
@@ -1933,7 +1925,9 @@ fn zrangebyscore(app: &Arc<App>, args: &[Frame]) -> Frame {
     ) {
         (Some(a), Some(b)) => (a, b),
         _ => {
-            return Frame::Error("ERR wrong number of arguments for 'zrangebyscore' command".into())
+            return Frame::Error(
+                "ERR wrong number of arguments for 'zrangebyscore' command".into(),
+            );
         }
     };
     let (Some(min), Some(max)) = (parse_score_bound(&min), parse_score_bound(&max)) else {
