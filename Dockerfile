@@ -1,5 +1,9 @@
 # Daikon — build stage
+# rust:1-slim has no C toolchain; jemalloc-sys and vendored Lua need cc/make.
 FROM rust:1-slim AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
 RUN cargo build --release --bin daikon-server

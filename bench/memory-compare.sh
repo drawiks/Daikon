@@ -43,7 +43,7 @@ start_valkey() {
 }
 
 start_daikon() {
-  "$ROOT/target/release/daikon-server" --port "$DK_PORT" --dir "$WORK" \
+  "${DAIKON_BIN:-$ROOT/target/release/daikon-server}" --port "$DK_PORT" --dir "$WORK" \
     --save "" --log-level error &
   DK_PID=$!
   for _ in $(seq 1 50); do

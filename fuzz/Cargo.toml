@@ -1,0 +1,41 @@
+[package]
+name = "daikon-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+
+daikon-protocol = { path = "../daikon-protocol" }
+daikon-core = { path = "../daikon-core" }
+daikon-persistence = { path = "../daikon-persistence" }
+
+# Detached from the root workspace: cargo-fuzz needs nightly and would
+# otherwise drag the whole workspace into fuzz builds.
+[workspace]
+
+[[bin]]
+name = "fuzz_parse"
+path = "fuzz_targets/fuzz_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rdb"
+path = "fuzz_targets/fuzz_rdb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_aof"
+path = "fuzz_targets/fuzz_aof.rs"
+test = false
+doc = false
+bench = false

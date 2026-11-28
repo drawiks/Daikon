@@ -1,32 +1,284 @@
 name: CI
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  VALKEY_VERSION: "8.1.1"
 
 jobs:
-  test:
+  fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets
-      - name: Tests
-        run: cargo test --all
+        with:
+          key: clippy
+      - run: cargo clippy --all-targets
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # stable + MSRV (rust-version in Cargo.toml)
+        toolchain: [stable, "1.86"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.toolchain }}
+      - run: cargo test --workspace
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - name: Coverage
+        env:
+          RUSTFLAGS: "" # llvm-cov manages instrumentation flags itself
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+      - name: Coverage summary
+        run: |
+          LF=$(awk -F: '/^LF:/{s+=$2} END{print s+0}' lcov.info)
+          LH=$(awk -F: '/^LH:/{s+=$2} END{print s+0}' lcov.info)
+          PCT=$(awk -v c="$LH" -v t="$LF" 'BEGIN{if(t>0) printf "%.1f", 100*c/t; else print "0"}')
+          {
+            echo "## Coverage: ${PCT}% lines (${LH}/${LF})"
+            echo
+            echo '```'
+            awk -F: '/^SF:/{f=$2} /^LF:/{lf=$2} /^LH:/{printf "%-45s %3d/%3d\n", f, $2, lf}' lcov.info \
+              | sort -t/ -k2 | head -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build
+      - run: cargo build --release --bin daikon-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daikon-server
+          path: target/release/daikon-server
+          retention-days: 14
+
+  bench:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: daikon-server
+          path: bin
+      - run: chmod +x bin/daikon-server
+      - uses: actions/cache@v4
+        with:
+          path: ~/.valkey
+          key: valkey-${{ env.VALKEY_VERSION }}
+      - run: bash scripts/setup-valkey.sh
+      - run: echo "$HOME/.valkey/bin" >> "$GITHUB_PATH"
+      - name: Benchmark (no pipeline)
+        env:
+          BENCH_N: 200000
+        run: |
+          bash scripts/bench-suite.sh --bin bin/daikon-server \
+            --summary "$GITHUB_STEP_SUMMARY" --json bench.json
+      - name: Benchmark (pipelined, P=16)
+        env:
+          BENCH_N: 300000
+          BENCH_PORT_BASE: 16710
+        run: |
+          bash scripts/bench-suite.sh --bin bin/daikon-server --pipelined \
+            --summary "$GITHUB_STEP_SUMMARY" --json bench-pipelined.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench*.json
+
+  memory:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: daikon-server
+          path: bin
+      - run: chmod +x bin/daikon-server
+      - uses: actions/cache@v4
+        with:
+          path: ~/.valkey
+          key: valkey-${{ env.VALKEY_VERSION }}
+      - run: bash scripts/setup-valkey.sh
+      - run: echo "$HOME/.valkey/bin" >> "$GITHUB_PATH"
+      - name: Memory comparison (RSS per key vs Valkey)
+        env:
+          DAIKON_BIN: bin/daikon-server
+          N_STRINGS: 200000
+          N_STRINGS100: 200000
+          N_CONTAINERS: 30000
+        run: MEMCMP_SUMMARY="$GITHUB_STEP_SUMMARY" MEMCMP_CSV=memory.csv bash bench/memory-compare.sh all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memory-results
+          path: memory.csv
+
+  differential:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: daikon-server
+          path: bin
+      - run: chmod +x bin/daikon-server
+      - uses: actions/cache@v4
+        with:
+          path: ~/.valkey
+          key: valkey-${{ env.VALKEY_VERSION }}
+      - run: bash scripts/setup-valkey.sh
+      - run: echo "$HOME/.valkey/bin" >> "$GITHUB_PATH"
+      - name: Differential corpus vs Valkey
+        run: |
+          set -u
+          WORK="$RUNNER_TEMP/diff"
+          mkdir -p "$WORK"
+          "$GITHUB_WORKSPACE/bin/daikon-server" --port 16650 --dir "$WORK" \
+            --save "" --log-level error &
+          DK_PID=$!
+          valkey-server --port 16651 --daemonize yes --save '' --dir "$WORK" \
+            --logfile "$WORK/valkey.log"
+          for _ in $(seq 1 100); do
+            (exec 3<>/dev/tcp/127.0.0.1/16650) 2>/dev/null && break
+            sleep 0.1
+          done
+          for _ in $(seq 1 100); do
+            valkey-cli -p 16651 ping >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          set +e
+          bash scripts/differential.sh 16650 16651 "$GITHUB_STEP_SUMMARY"
+          RC=$?
+          kill "$DK_PID" 2>/dev/null
+          valkey-cli -p 16651 shutdown nosave 2>/dev/null
+          exit $RC
+
+  size:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: daikon-server
+          path: bin
+      - name: Binary size
+        run: |
+          SIZE=$(stat -c %s bin/daikon-server)
+          echo "## Binary size: $((SIZE / 1024)) KiB ($SIZE bytes)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: size
+      - run: cargo install --locked cargo-bloat || true
+      - name: Bloat breakdown (best effort)
+        run: |
+          set +e
+          cargo bloat --release --bin daikon-server --crates -n 20 > bloat.txt 2>&1
+          {
+            echo
+            echo "<details><summary>cargo bloat (top crates)</summary>"
+            echo
+            echo '```'
+            head -35 bloat.txt
+            echo '```'
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloat-report
+          path: bloat.txt
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: audit
+      - run: cargo install --locked cargo-audit
+      - run: cargo audit
+
+  doc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: doc
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 
   docker:
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Build image
@@ -34,9 +286,16 @@ jobs:
       - name: Smoke test container
         run: |
           docker run -d --rm --name daikon-smoke -p 6379:6379 daikon:${{ github.sha }}
-          sleep 2
-          printf 'PING\r\n' | timeout 5 nc 127.0.0.1 6379 | grep -q PONG && echo "smoke OK" || (echo "smoke FAIL" && docker logs daikon-smoke && exit 1)
+          ok=0
+          for _ in $(seq 1 40); do
+            if printf 'PING\r\n' | timeout 2 nc 127.0.0.1 6379 2>/dev/null | grep -q PONG; then
+              ok=1; break
+            fi
+            sleep 0.5
+          done
+          docker logs daikon-smoke >&2 || true
           docker stop daikon-smoke
+          [ "$ok" = 1 ] && echo "smoke OK" || (echo "smoke FAIL" && exit 1)
       - name: Push (main only)
         if: github.ref == 'refs/heads/main'
         run: echo "tag+push when registry configured"
