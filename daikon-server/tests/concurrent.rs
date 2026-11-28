@@ -17,7 +17,7 @@ type Conn = (
     tokio::net::tcp::OwnedWriteHalf,
 );
 
-async fn spawn_server() -> u16 {
+async fn spawn_server() -> (u16, tempfile::TempDir) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let dir = tempfile::tempdir().unwrap();
@@ -52,14 +52,11 @@ async fn spawn_server() -> u16 {
         cluster_slots: "0-16383".into(),
         cluster_peers: String::new(),
     };
-    // TempDir живёт столько же, сколько сервер — утечёт в /tmp до конца
-    // прогона теста: приемлемо для стресса.
-    std::mem::forget(dir);
     tokio::spawn(daikon_server::app::serve_on(
         listener,
         daikon_server::app::build_app(cfg),
     ));
-    port
+    (port, dir)
 }
 
 async fn connect(port: u16) -> Conn {
@@ -112,7 +109,7 @@ fn as_int(f: &Frame) -> i64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_incr_never_loses_updates() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let (clients, rounds) = (8usize, 500usize);
     let mut handles = Vec::new();
     for _ in 0..clients {
@@ -134,7 +131,7 @@ async fn parallel_incr_never_loses_updates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_lpush_loses_no_elements() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let (producers, per_producer) = (4usize, 250usize);
     let mut handles = Vec::new();
     for p in 0..producers {
@@ -174,7 +171,7 @@ async fn parallel_lpush_loses_no_elements() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watch_exec_commits_exactly_once() {
-    let port = spawn_server().await;
+    let (port, _dir) = spawn_server().await;
     let (clients, rounds) = (6usize, 120usize);
     let mut handles = Vec::new();
     for _ in 0..clients {

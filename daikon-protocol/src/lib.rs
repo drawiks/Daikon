@@ -74,7 +74,19 @@ impl Parser {
             b':' => self.parse_integer(pos),
             b'$' => self.parse_bulk(pos),
             b'*' => self.parse_array(pos),
-            b'_' => Ok(Some(Frame::Null)), // RESP3 null (accept for compat)
+            // RESP3 null is exactly `_\r\n` (3 bytes). It MUST consume:
+            // a zero-width frame lets `%<huge>\r\n_` or `*<huge>\r\n_`
+            // loop `count` times without progress (fuzzing found the OOM).
+            b'_' => {
+                if self.buf.len() < *pos + 3 {
+                    return Ok(None); // need more data
+                }
+                if &self.buf[*pos..*pos + 3] != b"_\r\n" {
+                    return Err(ProtoError::Protocol("bad RESP3 null"));
+                }
+                *pos += 3;
+                Ok(Some(Frame::Null))
+            }
             b'%' => self.parse_map(pos),
             // Other RESP3 sigils are rejected honestly (documented gap).
             b'|' | b'>' | b',' | b'(' | b'=' | b'#' | b'!' => {
@@ -172,7 +184,9 @@ impl Parser {
         if count < 0 {
             return Ok(Some(Frame::Null));
         }
-        let mut pairs = Vec::with_capacity((count * 2).min(2048) as usize);
+        // count is attacker-controlled: never multiply before clamping
+        // (fuzz_parse: %888888888888888880 overflowed i64 here).
+        let mut pairs = Vec::with_capacity(count.min(1024) as usize * 2);
         for _ in 0..count {
             let (Some(k), Some(v)) = (self.parse(pos)?, self.parse(pos)?) else {
                 return Ok(None);
@@ -281,6 +295,48 @@ mod tests {
             parse_all(b"+OK\r\n-ERR bad\r\n"),
             vec![Frame::Simple("OK".into()), Frame::Error("ERR bad".into())]
         );
+    }
+
+    #[test]
+    fn resp3_null_consumes_and_cannot_stall() {
+        // Regression (fuzz_aof OOM): `_` used to return a frame without
+        // consuming bytes, so `%<huge>\r\n_...` looped `count` times.
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(b"_\r\n");
+        assert_eq!(p.next_frame().unwrap(), Some(Frame::Null));
+        assert_eq!(p.next_frame().unwrap(), None);
+
+        // Map with a huge declared count but only one real pair: stalls
+        // after consuming the pair, allocating at most the clamped capacity.
+        let mut p = Parser::new();
+        p.buffer_mut()
+            .extend_from_slice(b"%100000000\r\n_\r\n_\r\n");
+        assert_eq!(p.next_frame().unwrap(), None);
+
+        // Same for arrays.
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(b"*100000000\r\n_\r\n");
+        assert_eq!(p.next_frame().unwrap(), None);
+
+        // Malformed RESP3 null is a protocol error, not a null.
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(b"_x\r\n");
+        assert!(p.next_frame().is_err());
+    }
+
+    #[test]
+    fn map_huge_count_does_not_overflow() {
+        // Regression from fuzz_parse: `%888888888888888880` panicked in
+        // `count * 2` (i64 overflow) before the capacity clamp.
+        let mut p = Parser::new();
+        p.buffer_mut().extend_from_slice(b"%888888888888888880\r\n");
+        // No pairs present: the parser asks for more data, never panics.
+        assert!(matches!(p.next_frame(), Ok(None)));
+        // Same through an input stream that continues with garbage.
+        let mut p = Parser::new();
+        p.buffer_mut()
+            .extend_from_slice(b"%9223372036854775807\r\n+OK\r\n");
+        assert!(matches!(p.next_frame(), Ok(None)));
     }
 
     #[test]
