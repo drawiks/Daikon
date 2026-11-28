@@ -1,4 +1,5 @@
 //! Sharded in-memory storage.
+#![feature(portable_simd)]
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -2455,8 +2456,25 @@ impl Db {
     // Vectors
     /// Cosine similarity in f64 (f32 inputs; zero-norm → 0.0, never NaN).
     fn cosine(a: &[f32], b: &[f32]) -> f64 {
-        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-        for i in 0..a.len() {
+        use std::simd::f32x8;
+        use std::simd::num::SimdFloat;
+        let mut dot = f32x8::splat(0.0);
+        let mut na = f32x8::splat(0.0);
+        let mut nb = f32x8::splat(0.0);
+        let chunks = a.len() / 8;
+        for i in 0..chunks {
+            let x = f32x8::from_slice(&a[i * 8..]);
+            let y = f32x8::from_slice(&b[i * 8..]);
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        let (mut dot, mut na, mut nb) = (
+            dot.reduce_sum() as f64,
+            na.reduce_sum() as f64,
+            nb.reduce_sum() as f64,
+        );
+        for i in chunks * 8..a.len() {
             let (x, y) = (a[i] as f64, b[i] as f64);
             dot += x * y;
             na += x * x;
@@ -3219,10 +3237,16 @@ impl Db {
             }
             Ok(n)
         } else {
-            Ok(buf[s as usize..=e as usize]
+            use std::simd::num::SimdUint;
+            use std::simd::u8x16;
+            let bytes = &buf[s as usize..=e as usize];
+            let (chunks, rest) = bytes.as_chunks::<16>();
+            let mut n: u64 = chunks
                 .iter()
-                .map(|b| b.count_ones() as u64)
-                .sum())
+                .map(|c| u8x16::from_slice(c).count_ones().reduce_sum() as u64)
+                .sum();
+            n += rest.iter().map(|b| b.count_ones() as u64).sum::<u64>();
+            Ok(n)
         }
     }
 
