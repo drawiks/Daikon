@@ -293,12 +293,14 @@ jobs:
         run: docker build -t daikon:${{ github.sha }} .
       - name: Smoke test container
         run: |
+          # The runner image has no nc: use bash /dev/tcp.
           docker run -d --rm --name daikon-smoke -p 6379:6379 daikon:${{ github.sha }}
           ok=0
           for _ in $(seq 1 40); do
-            if printf 'PING\r\n' | timeout 2 nc 127.0.0.1 6379 2>/dev/null | grep -q PONG; then
-              ok=1; break
-            fi
+            reply=$(timeout 5 bash -c \
+              'exec 3<>/dev/tcp/127.0.0.1/6379; printf "PING\r\n" >&3; head -c 7 <&3' \
+              2>/dev/null || true)
+            if [[ "$reply" == *PONG* ]]; then ok=1; break; fi
             sleep 0.5
           done
           docker logs daikon-smoke >&2 || true

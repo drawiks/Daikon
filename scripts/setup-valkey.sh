@@ -9,7 +9,7 @@ set -euo pipefail
 V="${1:-${VALKEY_VERSION:-8.1.1}}"
 BIN="$HOME/.valkey/bin"
 
-if [[ -x "$BIN/valkey-server" ]] && "$BIN/valkey-server" --version 2>/dev/null | grep -q "valkey $V"; then
+if [[ -x "$BIN/valkey-server" ]] && "$BIN/valkey-server" --version 2>/dev/null | grep -q "v=$V"; then
   echo "valkey $V already installed"
   exit 0
 fi
@@ -18,7 +18,7 @@ echo "building valkey $V from source..."
 rm -rf "$HOME/.valkey-src"
 git clone --depth 1 --branch "$V" https://github.com/valkey-io/valkey "$HOME/.valkey-src" >&2
 # MALLOC=libc: the bundled jemalloc fails to build with the runner gcc.
-make -C "$HOME/.valkey-src" MALLOC=libc -j"$(nproc)" valkey-server valkey-cli valkey-benchmark >&2
+make -C "$HOME/.valkey-src" MALLOC=libc -j"$(nproc)" >&2
 mkdir -p "$BIN"
 cp "$HOME/.valkey-src/src/valkey-server" \
    "$HOME/.valkey-src/src/valkey-cli" \
