@@ -387,6 +387,10 @@ pub enum DbError {
     BitOffset,
     #[error("ERR vector dimension mismatch")]
     DimMismatch,
+    #[error("ERR hash value is not an integer")]
+    HashNotInt,
+    #[error("ERR hash value is not a float")]
+    HashNotFloat,
     #[error("{0}")]
     StreamMsg(&'static str),
 }
@@ -517,7 +521,7 @@ fn resolve_id(id: NewId, top: Option<(u64, u64)>) -> DbResult<(u64, u64)> {
     let new_id = match (id, top) {
         (NewId::Exact(0, 0), _) => {
             return Err(DbError::StreamMsg(
-                "The ID specified in XADD must be greater than 0-0",
+                "ERR The ID specified in XADD must be greater than 0-0",
             ));
         }
         (NewId::Exact(ms, seq), _) => (ms, seq),
@@ -529,7 +533,7 @@ fn resolve_id(id: NewId, top: Option<(u64, u64)>) -> DbResult<(u64, u64)> {
                 (ms, tseq + 1)
             } else {
                 return Err(DbError::StreamMsg(
-                    "The ID specified in XADD is equal or smaller than the target stream top item",
+                    "ERR The ID specified in XADD is equal or smaller than the target stream top item",
                 ));
             }
         }
@@ -544,7 +548,7 @@ fn resolve_id(id: NewId, top: Option<(u64, u64)>) -> DbResult<(u64, u64)> {
     if let Some(t) = top {
         if new_id <= t {
             return Err(DbError::StreamMsg(
-                "The ID specified in XADD is equal or smaller than the target stream top item",
+                "ERR The ID specified in XADD is equal or smaller than the target stream top item",
             ));
         }
     }
@@ -1692,7 +1696,7 @@ impl Db {
                                 let cur: i64 = std::str::from_utf8(v)
                                     .ok()
                                     .and_then(|s| s.trim().parse().ok())
-                                    .ok_or(DbError::NotInt)?;
+                                    .ok_or(DbError::HashNotInt)?;
                                 cur + delta
                             }
                             None => delta,
@@ -1785,7 +1789,7 @@ impl Db {
                                 let cur: f64 = std::str::from_utf8(v)
                                     .ok()
                                     .and_then(|s| s.trim().parse().ok())
-                                    .ok_or(DbError::NotInt)?;
+                                    .ok_or(DbError::HashNotFloat)?;
                                 cur + delta
                             }
                             None => delta,
@@ -4222,7 +4226,7 @@ mod tests {
             Ok(Bytes::from_static(b"2"))
         );
         db.hset(b("h"), vec![(b("s"), b("abc"))]).unwrap();
-        assert!(matches!(db.hincrby(b"h", b"s", 1), Err(DbError::NotInt)));
+        assert!(matches!(db.hincrby(b"h", b"s", 1), Err(DbError::HashNotInt)));
     }
 
     #[test]

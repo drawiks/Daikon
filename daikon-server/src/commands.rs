@@ -107,10 +107,23 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
     }
 
     // Table lookup: unknown commands fail fast and poison an open MULTI.
+    // Redis 7 text: ERR unknown command 'X', with args beginning with: 'a' 'b'
     let Some(def) = lookup(&name) else {
+        let mut args_tail = String::new();
+        for a in args.iter().skip(1) {
+            if args_tail.len() > 128 {
+                break; // Redis truncates long argument lists the same way
+            }
+            if let Frame::Bulk(b) = a {
+                args_tail.push('\'');
+                args_tail.push_str(&String::from_utf8_lossy(b));
+                args_tail.push_str("' ");
+            }
+        }
         let err = Frame::Error(format!(
-            "ERR unknown command '{}'",
-            String::from_utf8_lossy(&cmd)
+            "ERR unknown command '{}', with args beginning with: {}",
+            String::from_utf8_lossy(&cmd),
+            args_tail
         ));
         if state.in_multi() {
             state.txn_dirty = true;
@@ -167,14 +180,27 @@ pub(crate) fn dispatch_frame(
         return (vec![Frame::Error("ERR bad command format".into())], vec![]);
     };
     let Some(def) = lookup(&upper) else {
+        // Same Redis 7 text as the outer gate (reached via redis.call).
         let original = match &args[0] {
             Frame::Bulk(b) => b.clone(),
             _ => Bytes::new(),
         };
+        let mut args_tail = String::new();
+        for a in args.iter().skip(1) {
+            if args_tail.len() > 128 {
+                break;
+            }
+            if let Frame::Bulk(b) = a {
+                args_tail.push('\'');
+                args_tail.push_str(&String::from_utf8_lossy(b));
+                args_tail.push_str("' ");
+            }
+        }
         return (
             vec![Frame::Error(format!(
-                "ERR unknown command '{}'",
-                String::from_utf8_lossy(&original)
+                "ERR unknown command '{}', with args beginning with: {}",
+                String::from_utf8_lossy(&original),
+                args_tail
             ))],
             vec![],
         );
@@ -556,7 +582,10 @@ fn multi(state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
 
 fn discard(state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
     if !state.in_multi() {
-        return (vec![Frame::Error("DISCARD without MULTI".into())], vec![]);
+        return (
+            vec![Frame::Error("ERR DISCARD without MULTI".into())],
+            vec![],
+        );
     }
     state.txn_queue = None;
     state.txn_dirty = false;
@@ -608,7 +637,7 @@ fn unwatch(state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
 
 fn exec_txn(app: &Arc<App>, state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
     let Some(queue) = state.txn_queue.take() else {
-        return (vec![Frame::Error("EXEC without MULTI".into())], vec![]);
+        return (vec![Frame::Error("ERR EXEC without MULTI".into())], vec![]);
     };
     if state.txn_dirty {
         state.txn_dirty = false;
@@ -1842,16 +1871,18 @@ fn zpop(app: &Arc<App>, args: &[Frame], min: bool) -> Frame {
 }
 
 fn zcount(app: &Arc<App>, args: &[Frame]) -> Frame {
-    let (Some(key), Some(min), Some(max)) = (
-        args.first().and_then(arg_bulk),
-        args.get(1)
-            .and_then(arg_bulk)
-            .and_then(|b| parse_score_bound(&b)),
-        args.get(2)
-            .and_then(arg_bulk)
-            .and_then(|b| parse_score_bound(&b)),
-    ) else {
+    let Some(key) = args.first().and_then(arg_bulk) else {
         return Frame::Error("ERR wrong number of arguments for 'zcount' command".into());
+    };
+    let (min, max) = match (
+        args.get(1).and_then(arg_bulk),
+        args.get(2).and_then(arg_bulk),
+    ) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Frame::Error("ERR wrong number of arguments for 'zcount' command".into()),
+    };
+    let (Some(min), Some(max)) = (parse_score_bound(&min), parse_score_bound(&max)) else {
+        return Frame::Error("ERR min or max is not a float".into());
     };
     let min = daikon_core::ScoreBound {
         val: min.0,
@@ -1893,16 +1924,20 @@ fn zrange(app: &Arc<App>, args: &[Frame], rev: bool) -> Frame {
 
 /// ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]
 fn zrangebyscore(app: &Arc<App>, args: &[Frame]) -> Frame {
-    let (Some(key), Some(min), Some(max)) = (
-        args.first().and_then(arg_bulk),
-        args.get(1)
-            .and_then(arg_bulk)
-            .and_then(|b| parse_score_bound(&b)),
-        args.get(2)
-            .and_then(arg_bulk)
-            .and_then(|b| parse_score_bound(&b)),
-    ) else {
+    let Some(key) = args.first().and_then(arg_bulk) else {
         return Frame::Error("ERR wrong number of arguments for 'zrangebyscore' command".into());
+    };
+    let (min, max) = match (
+        args.get(1).and_then(arg_bulk),
+        args.get(2).and_then(arg_bulk),
+    ) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            return Frame::Error("ERR wrong number of arguments for 'zrangebyscore' command".into())
+        }
+    };
+    let (Some(min), Some(max)) = (parse_score_bound(&min), parse_score_bound(&max)) else {
+        return Frame::Error("ERR min or max is not a float".into());
     };
     let mut withscores = false;
     let mut offset = 0usize;

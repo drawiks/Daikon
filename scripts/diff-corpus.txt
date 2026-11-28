@@ -1,0 +1,191 @@
+# Differential corpus: commands run in order against BOTH servers; every
+# reply must match byte-exactly (valkey-cli default formatting).
+# State accumulates — the trailing DBSIZE check asserts both servers ended
+# with the identical keyspace.
+# Lines are bash word lists (quote args with spaces).
+
+# --- connection basics ---
+PING
+ECHO "hello world"
+ECHO pong
+
+# --- strings ---
+SET s:1 hello
+GET s:1
+STRLEN s:1
+TYPE s:1
+GET missing
+STRLEN missing
+TYPE missing
+SET
+SET k
+GET
+GET s:1 extra
+SET s:1 v bogusflag
+SET s:2 v1 NX
+GET s:2
+SET s:2 v2 NX
+SET missing v XX
+INCR missing
+SET cnt 10
+INCR cnt
+INCRBY cnt 5
+DECR cnt
+DECRBY cnt 3
+SET notnum abc
+INCR notnum
+INCRBY notnum 1
+DECR missing
+
+# --- wrong type ---
+LPUSH s:1 x
+HGET s:1 f
+ZADD s:1 1 m
+LINDEX s:1 0
+HLEN s:1
+
+# --- lists ---
+RPUSH l:1 a b c
+LLEN l:1
+LRANGE l:1 0 -1
+LINDEX l:1 1
+LPOS l:1 b
+LSET l:1 1 B
+LRANGE l:1 0 -1
+LPOP l:1
+RPOP l:1
+LPUSH l:1 z
+LPOP l:1 5
+LPOP missing
+LRANGE missing 0 -1
+LPUSH
+RPUSH l:2
+
+# --- hashes ---
+HSET h:1 f1 v1 f2 v2
+HGET h:1 f1
+HGET h:1 nope
+HMGET h:1 f1 f2 nope
+HEXISTS h:1 f1
+HEXISTS h:1 nope
+HLEN h:1
+HSTRLEN h:1 f1
+HDEL h:1 f2
+HSETNX h:1 f1 replaced
+HSETNX h:1 f9 new
+HGET h:1 f9
+HINCRBY h:1 n 5
+HINCRBY h:1 n -2
+HINCRBYFLOAT h:1 fl 1.5
+HINCRBY h:1 f1 1
+HSET h:2 x
+HINCRBY missing c 7
+HGETALL missing
+
+# --- sets ---
+SADD st:1 a b c
+SCARD st:1
+SISMEMBER st:1 a
+SISMEMBER st:1 z
+SMISMEMBER st:1 a z
+SREM st:1 b
+SADD st:2 x y
+SUNIONSTORE dst:u st:1 st:2
+SCARD dst:u
+SINTERSTORE dst:i st:1 st:2
+SCARD dst:i
+SADD
+SISMEMBER st:1
+
+# --- sorted sets ---
+ZADD z:1 1 a 2 b
+ZCARD z:1
+ZSCORE z:1 a
+ZSCORE z:1 nope
+ZRANK z:1 b
+ZRANK z:1 nope
+ZREVRANK z:1 b
+ZCOUNT z:1 1 2
+ZRANGEBYSCORE z:1 '(1' +inf
+ZRANGE z:1 0 -1
+ZRANGE z:1 0 -1 WITHSCORES
+ZINCRBY z:1 5 a
+ZADD z:1 NX 9 a
+ZADD z:1 2.5 c
+ZSCORE z:1 c
+ZREM z:1 c
+ZPOPMIN z:1
+ZPOPMIN z:1
+ZADD z:1
+ZADD z:1 abc m
+ZADD z:1 1 m NX XX
+ZRANGEBYSCORE z:1 bad '(inf'
+
+# --- bitmaps ---
+SETBIT b:1 0 1
+SETBIT b:1 1 1
+GETBIT b:1 0
+GETBIT b:1 99
+BITCOUNT b:1
+BITPOS b:1 1
+BITPOS b:1 0
+BITOP AND dst:b b:1 b:1
+STRLEN dst:b
+SETBIT b:1
+BITPOS b:1
+
+# --- expiry ---
+EXPIRE s:2 100
+PERSIST s:2
+PERSIST s:2
+EXPIRE missing 100
+EXPIRE s:2 abc
+EXPIRE s:2
+PEXPIREAT s:2 1
+GET s:2
+
+# --- generic ---
+EXISTS s:1 k1
+DEL s:1
+EXISTS s:1
+DEL
+DBSIZE
+# --- streams ---
+XADD x:1 1-1 f v
+XADD x:1 1-1 f v
+XADD x:1 1-0 f v
+XLEN x:1
+XRANGE x:1 - +
+XRANGE x:1 2-2 + COUNT 1
+XREAD STREAMS x:1 0
+XDEL x:1 1-1
+XLEN x:1
+XADD x:2 0-1 f v
+XADD
+XADD x:1 5-1 f
+XADD x:1 1-2 f v v2
+XLEN x:1
+
+# --- transactions ---
+MULTI
+SET t:1 v
+GET t:1
+EXEC
+GET t:1
+MULTI
+SET t:2 v
+DISCARD
+GET t:2
+SET w 1
+WATCH w
+SET w 2
+MULTI
+SET w 3
+EXEC
+GET w
+WATCH missing
+UNWATCH
+MULTI
+BOGUSCOMMAND x
+DISCARD
+EXEC
