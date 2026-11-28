@@ -1297,14 +1297,14 @@ fn rpoplpush(app: &Arc<App>, args: &[Frame]) -> Frame {
 // ---------- Hashes ----------
 
 fn hset(app: &Arc<App>, args: &[Frame]) -> Frame {
-    if args.len() < 3 || args.len() % 2 == 0 {
+    if args.len() < 3 || args.len().is_multiple_of(2) {
         return Frame::Error("ERR wrong number of arguments for 'hset' command".into());
     }
     let Some(key) = args.first().and_then(arg_bulk) else {
         return Frame::Error("ERR wrong number of arguments for 'hset' command".into());
     };
     let mut pairs = Vec::with_capacity(args.len() / 2);
-    for w in args[1..].chunks_exact(2) {
+    for w in args[1..].as_chunks::<2>().0 {
         let (Some(f), Some(v)) = (arg_bulk(&w[0]), arg_bulk(&w[1])) else {
             return Frame::Error("ERR wrong number of arguments for 'hset' command".into());
         };
@@ -1724,14 +1724,14 @@ fn zadd(app: &Arc<App>, args: &[Frame]) -> Frame {
         return Frame::Error("ERR syntax error".into());
     }
     let tail = &args[i..];
-    if tail.is_empty() || tail.len() % 2 != 0 {
+    if tail.is_empty() || !tail.len().is_multiple_of(2) {
         return Frame::Error("ERR syntax error".into());
     }
     if opts.incr && tail.len() != 2 {
         return Frame::Error("ERR INCR option supports a single increment-element pair".into());
     }
     let mut members = Vec::with_capacity(tail.len() / 2);
-    for w in tail.chunks_exact(2) {
+    for w in tail.as_chunks::<2>().0 {
         let (Some(s), Some(m)) = (
             arg_bulk(&w[0]).and_then(|b| parse_score(&b)),
             arg_bulk(&w[1]),
@@ -2296,14 +2296,14 @@ fn xadd(app: &Arc<App>, args: &[Frame]) -> Frame {
         i += 1;
     }
     let rest = &args[i..];
-    if rest.len() < 3 || rest.len() % 2 == 0 {
+    if rest.len() < 3 || rest.len().is_multiple_of(2) {
         return Frame::Error("ERR wrong number of arguments for 'xadd' command".into());
     }
     let Some(id) = arg_bulk(&rest[0]).and_then(|b| parse_xadd_id(&b)) else {
         return Frame::Error("ERR syntax error".into());
     };
     let mut fields = Vec::with_capacity(rest.len() / 2);
-    for w in rest[1..].chunks_exact(2) {
+    for w in rest[1..].as_chunks::<2>().0 {
         let (Some(f), Some(v)) = (arg_bulk(&w[0]), arg_bulk(&w[1])) else {
             return Frame::Error("ERR wrong number of arguments for 'xadd' command".into());
         };
@@ -2437,7 +2437,7 @@ pub(crate) fn parse_xread(app: &Arc<App>, args: &[Frame]) -> Result<XReadArgs, F
         i += 1;
     }
     let rest = &args[i..];
-    if rest.is_empty() || rest.len() % 2 != 0 {
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
         return Err(Frame::Error(
             "ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified."
                 .into(),
@@ -3694,12 +3694,14 @@ fn acl_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>
 
 /// Raw f32 LE bytes -> embedding. Rejects empty, ragged, and non-finite.
 fn parse_vector(raw: &[u8]) -> Option<Vec<f32>> {
-    if raw.is_empty() || raw.len() % 4 != 0 {
+    if raw.is_empty() || !raw.len().is_multiple_of(4) {
         return None;
     }
     let emb: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     if emb.iter().any(|f| !f.is_finite()) {
         return None;
@@ -3712,11 +3714,11 @@ fn vadd(app: &Arc<App>, args: &[Frame]) -> Frame {
         return Frame::Error("ERR wrong number of arguments for 'vadd' command".into());
     };
     let tail = &args[1..];
-    if tail.is_empty() || tail.len() % 2 != 0 {
+    if tail.is_empty() || !tail.len().is_multiple_of(2) {
         return Frame::Error("ERR syntax error".into());
     }
     let mut pairs = Vec::with_capacity(tail.len() / 2);
-    for w in tail.chunks_exact(2) {
+    for w in tail.as_chunks::<2>().0 {
         let (Some(v), Some(m)) = (arg_bulk(&w[0]), arg_bulk(&w[1])) else {
             return Frame::Error("ERR syntax error".into());
         };
@@ -3972,10 +3974,10 @@ fn ts_create(app: &Arc<App>, args: &[Frame]) -> Frame {
             return Frame::Error("ERR syntax error".into());
         }
         let tail = &args[2..];
-        if tail.is_empty() || tail.len() % 2 != 0 {
+        if tail.is_empty() || !tail.len().is_multiple_of(2) {
             return Frame::Error("ERR syntax error".into());
         }
-        for w in tail.chunks_exact(2) {
+        for w in tail.as_chunks::<2>().0 {
             let (Some(l), Some(v)) = (arg_bulk(&w[0]), arg_bulk(&w[1])) else {
                 return Frame::Error("ERR syntax error".into());
             };

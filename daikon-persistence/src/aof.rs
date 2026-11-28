@@ -84,7 +84,7 @@ impl AofHandle {
         Ok(Self { tx, policy: shared })
     }
 
-    /// Queue bytes for writing. For `Always`, use [`append_sync`] instead.
+    /// Queue bytes for writing. For `Always`, use [`AofHandle::append_sync`] instead.
     pub fn append(&self, data: Bytes) {
         let _ = self.tx.send(WriterMsg::Append { data, ack: None });
     }

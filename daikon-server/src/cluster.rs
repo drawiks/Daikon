@@ -6,7 +6,7 @@
 //! - `cluster-slots` (owned ranges, default `0-16383`), `cluster-peers`
 //!   (`start-end=addr,...`) for MOVED targets. Slots nobody owns reply
 //!   CLUSTERDOWN (there is no migration, so never ASK).
-//! - Gate scope: single-key commands read args[1]; DEL/EXISTS/MGET/MSET/
+//! - Gate scope: single-key commands read `args[1]`; DEL/EXISTS/MGET/MSET/
 //!   MSETNX/UNLINK/WATCH check all keys (CROSSSLOT on split); EVAL/EVALSHA
 //!   parse numkeys; blocking pops check all-but-timeout. SCAN/KEYS/FLUSH/
 //!   pubsub/scripting are node-local by design (documented).
