@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 [workspace.dependencies]
 bytes = { version = "1", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }

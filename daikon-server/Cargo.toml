@@ -37,3 +37,6 @@ tempfile = "3"
 libc = "0.2"
 rcgen = "0.13"
 wat = "1"
+
+[lints]
+workspace = true
