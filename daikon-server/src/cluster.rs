@@ -1,23 +1,16 @@
-//! Cluster-minimal (5c): static sharding without gossip, failover, or
-//! migration. Enough for cluster-aware clients against one node, plus
-//! honest MOVED redirects for manually sharded static topologies.
+//! Static cluster mode: configured slot ranges and MOVED targets, no gossip,
+//! failover or migration.
 //!
-//! - Slot hash: CRC16-CCITT (XMODEM) with `{hashtag}` support, like Redis.
-//! - `cluster-slots` (owned ranges, default `0-16383`), `cluster-peers`
-//!   (`start-end=addr,...`) for MOVED targets. Slots nobody owns reply
-//!   CLUSTERDOWN (there is no migration, so never ASK).
-//! - Gate scope: single-key commands read `args[1]`; DEL/EXISTS/MGET/MSET/
-//!   MSETNX/UNLINK/WATCH check all keys (CROSSSLOT on split); EVAL/EVALSHA
-//!   parse numkeys; blocking pops check all-but-timeout. SCAN/KEYS/FLUSH/
-//!   pubsub/scripting are node-local by design (documented).
+//! Single-key commands gate on `args[1]`; DEL/EXISTS/WATCH gate on all keys
+//! (CROSSSLOT on a split); EVAL/EVALSHA parse numkeys; blocking pops check
+//! every key. SCAN/KEYS/FLUSH and pub/sub are node-local.
 
 use bytes::Bytes;
 use daikon_protocol::Frame;
 
 pub const SLOT_COUNT: u16 = 16384;
 
-/// CRC16-CCITT (XMODEM, poly 0x1021, init 0x0000). Bitwise: keys are short,
-/// a 512-byte table is not worth it.
+/// CRC16-CCITT (XMODEM). Bitwise: keys are short.
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
     for &b in data {
@@ -33,8 +26,8 @@ pub fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
-/// Hash tag: `{...}` contents hash instead of the whole key (empty braces
-/// and missing closing brace fall back to the full key, like Redis).
+/// `{...}` content hashes instead of the whole key; empty or unclosed
+/// braces fall back to the full key.
 pub fn slot(key: &[u8]) -> u16 {
     let mut tag: Option<&[u8]> = None;
     if let Some(open) = key.iter().position(|&c| c == b'{') {
@@ -193,7 +186,7 @@ pub fn key_slots(name: &[u8], args: &[Frame]) -> Vec<u16> {
         _ if is_nokey(name) => Vec::new(),
         // Default: first argument is the key. Source+destination commands
         // (COPY/SMOVE/LMOVE/...) behave single-key when both ends hash
-        // alike; cross-slot pairs are a documented gap.
+        // alike; cross-slot pairs are not detected.
         _ => args
             .first()
             .and_then(as_key)

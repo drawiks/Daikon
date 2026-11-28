@@ -1,10 +1,9 @@
-//! ACL: users, passwords, command allowlists (5b MVP).
+//! Users, passwords and command allowlists.
 //!
-//! Supported SETUSER selectors: `on|off`, `nopass`, `resetpass`, `reset`,
-//! `+cmd`, `-cmd`, `+@all`, `-@all`, `>plaintext-pass`, `#sha256-hex`.
-//! Everything else (`~patterns`, `&channels`, other `@categories`) is
-//! REJECTED (fail closed) — key patterns arrive in a later step.
-//! Users live in memory; `aclfile` is loaded at startup (save-back deferred).
+//! SETUSER selectors: `on`, `off`, `nopass`, `resetpass`, `reset`, `+cmd`,
+//! `-cmd`, `+@all`, `-@all`, `>pass`, `#sha256`. Everything else is rejected:
+//! key and channel patterns are not supported. Users live in memory; the
+//! aclfile is loaded at startup.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,8 +43,7 @@ impl AclUser {
         self.pass_hashes.iter().any(|h| h == &hash)
     }
 
-    /// Command gate: exact-name allowlist on top of the +@all baseline.
-    /// Deny always wins (Redis semantics for overlapping rules).
+    /// Deny wins over allow.
     pub fn may_run(&self, upper_cmd: &[u8]) -> bool {
         if !self.enabled {
             return false;
@@ -172,8 +170,7 @@ pub fn load_aclfile(path: &str) -> Result<HashMap<String, Arc<AclUser>>, String>
     Ok(users)
 }
 
-/// Render users back in aclfile format (for ADMIN tooling; server keeps
-/// load-only in 5b — no live rewrite of the file).
+/// Render users in aclfile format.
 #[allow(dead_code)]
 pub fn render_aclfile(users: &HashMap<String, Arc<AclUser>>) -> String {
     let mut names: Vec<&String> = users.keys().collect();

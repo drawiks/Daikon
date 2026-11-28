@@ -3449,9 +3449,7 @@ async fn module_list_and_honest_load_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_key_survives_rdb_restart() {
-    // Regression (caught by proptest value_bincode_roundtrip): a bare
-    // serde_json::Value inside Value serialized but never loaded back —
-    // one JSON key made the whole snapshot unreadable.
+    // A JSON key must survive an RDB round-trip.
     use tokio::net::TcpListener;
 
     let dir = tempfile::tempdir().unwrap();

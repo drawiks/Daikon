@@ -1,8 +1,6 @@
-//! Blocking commands: BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BZPOPMIN/BZPOPMAX and
-//! XREAD ... BLOCK. Register-then-pop ordering guarantees no missed wake-ups;
-//! spurious wakes just re-pop and re-wait. Every exit path unregisters.
-//!
-//! Handled in connection.rs *before* the sync dispatcher (which can't await).
+//! Blocking commands, handled before the sync dispatcher because they await.
+//! Register-then-pop ordering prevents missed wake-ups; every exit path
+//! unregisters.
 
 use crate::app::App;
 use crate::blockers::WaitKind;
@@ -14,8 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
-/// True when this frame needs the async blocking path. Callers must skip this
-/// while MULTI is active or subscribed (those go through normal dispatch).
+/// True when this frame needs the async path (not inside MULTI or SUBSCRIBE).
 pub fn is_blocking(frame: &Frame) -> bool {
     let Frame::Array(items) = frame else {
         return false;
@@ -125,8 +122,8 @@ where
         parser,
     } = ctx;
     loop {
-        // Register FIRST so a concurrent push either lands before the pop
-        // (fast path hits) or fires a wake (no missed wake-ups).
+        // Register first: a concurrent push either lands before the pop or
+        // fires a wake.
         let mut rxs = Vec::with_capacity(keys.len());
         for k in keys {
             rxs.push(app.blockers.wait(kind, state.id, k));
@@ -239,7 +236,7 @@ where
     };
     let args: Vec<Frame> = items[1..].to_vec();
     let upper = cmd.to_ascii_uppercase();
-    // Cluster slot gate (blocking commands bypass the normal dispatch path).
+    // Cluster gate: blocking commands bypass normal dispatch.
     if let Some(cl) = app.cluster.as_ref()
         && let Some(err) = crate::cluster::gate(cl, &upper, &args)
     {

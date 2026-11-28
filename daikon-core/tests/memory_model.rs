@@ -1,12 +1,5 @@
-//! Diagnostic: real allocator usage vs the Db memory model.
-//!
-//! Fills a Db with N string keys and compares three numbers:
-//!
-//! - jemalloc `allocated` (bytes actually held by the allocator)
-//! - `Db::used()` (our accounting model)
-//! - RSS delta (what the OS sees)
-//!
-//! Run with `--nocapture` to see the numbers.
+//! Compares jemalloc `allocated`, `Db::used()` and the RSS delta for N keys.
+//! Run with `--nocapture`.
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;

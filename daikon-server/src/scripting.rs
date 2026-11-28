@@ -1,13 +1,6 @@
-//! Lua scripting: EVAL/EVALSHA/SCRIPT via mlua (vendored Lua 5.4).
-//!
-//! Atomicity comes from the caller holding the global write guard for the
-//! whole script (see `execute`). `redis.call` effects journal individually,
-//! exactly like EXEC inner commands — including effects of scripts that later
-//! error (same as Redis: no rollback).
-//!
-//! Deliberate gaps (documented): no `redis.error_reply`, no
-//! `redis.replicate_commands` (effects always journaled), no status timeout —
-//! runaway scripts are killed by an instruction budget instead.
+//! Lua scripting via mlua (vendored Lua 5.4). Callers hold the write guard.
+//! Script effects journal individually; a later error does not roll back.
+//! Runaway scripts are stopped by an instruction budget.
 
 use crate::session::ConnState;
 use bytes::Bytes;
@@ -17,8 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::app::App;
 
-/// Script cache: sha1-hex -> source. Compiled fresh per execution
-/// (ponytail: bytecode cache only if EVALSHA bench demands it).
+/// sha1-hex -> source; compiled per execution.
 pub type ScriptCache = dashmap::DashMap<String, String>;
 
 /// Rough instruction budget per script (hook fires every 100k).
@@ -30,8 +22,7 @@ struct StatusReply(String);
 
 impl mlua::UserData for StatusReply {}
 
-/// Run a script source with KEYS/ARGV set. Caller holds the write guard.
-/// Returns the script reply plus journal chunks from redis.call effects.
+/// Run a script with KEYS/ARGV; returns the reply and journal chunks.
 pub fn run_script(
     app: &Arc<App>,
     source: &str,
@@ -39,7 +30,7 @@ pub fn run_script(
     argv: Vec<Bytes>,
 ) -> Result<(Frame, Vec<Bytes>), String> {
     let lua = Lua::new();
-    // Instruction budget against infinite loops (deterministic-ish kill).
+    // Instruction budget stops infinite loops.
     let budget = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(INSTRUCTION_BUDGET));
     let budget_hook = budget.clone();
     lua.set_hook(
@@ -80,8 +71,7 @@ pub fn run_script(
     let logs: Arc<Mutex<Vec<Bytes>>> = Arc::new(Mutex::new(Vec::new()));
 
     let redis = lua.create_table().map_err(|e| e.to_string())?;
-    // Dummy session shared by both bridges: SUBSCRIBE/WATCH inside scripts
-    // mutate throwaway state (mlua closures are Fn, hence the Mutex).
+    // Dummy session: SUBSCRIBE/WATCH inside scripts mutate throwaway state.
     let dummy = Arc::new(Mutex::new(ConnState::new(0)));
     for (name, pcall) in [("call", false), ("pcall", true)] {
         let app = app.clone();
@@ -197,8 +187,7 @@ fn reply_to_lua(lua: &Lua, f: Frame) -> Result<LuaValue, mlua::Error> {
             Ok(LuaValue::Table(t))
         }
         Frame::Map(pairs) => {
-            // Flat sequence like Redis returns maps to Lua (RESP3 clients
-            // interpret even-length arrays as maps).
+            // Flat sequence; RESP3 clients interpret it as a map.
             let t = lua.create_table()?;
             let mut i = 1;
             for (k, v) in pairs {
@@ -222,8 +211,7 @@ fn lua_to_frame(v: LuaValue) -> Result<Frame, mlua::Error> {
         LuaValue::Number(n) => Ok(Frame::Integer(n as i64)),
         LuaValue::String(s) => Ok(Frame::Bulk(Bytes::copy_from_slice(&s.as_bytes()))),
         LuaValue::Table(t) => {
-            // Redis quirk: a table carrying an "err" string field (as produced
-            // by redis.pcall on failure) converts to an error reply.
+            // A table with an "err" field becomes an error reply.
             if let Ok(err) = t.get::<String>("err") {
                 return Ok(Frame::Error(err));
             }

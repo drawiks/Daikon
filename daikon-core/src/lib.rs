@@ -1,5 +1,4 @@
-//! Sharded in-memory storage. Phase 1: strings with TTL.
-//! # ponytail: single DashMap (internally sharded); per-core owned shards + VLL txns come in Phase 2
+//! Sharded in-memory storage.
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -8,7 +7,6 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Stored value. String types are inline; containers grow in Phase 2 steps.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Str(Bytes),
@@ -18,20 +16,14 @@ pub enum Value {
     Hash(HashMap<Bytes, Bytes>),
     ZSet(ZSet),
     Stream(Stream),
-    // Appended last: bincode variant indices 0-6 stay stable for old RDBs.
+    // Appended last: bincode indices of existing variants stay stable.
     Vector(Vector),
-    // Appended last: indices 0-8 stay stable.
     Series(Series),
-    // Json was never shippable as a bare serde_json::Value: bincode
-    // serializes it but cannot load it back (deserialize_any is
-    // unsupported), so one JSON key would poison the whole snapshot.
-    // The wrapper stores canonical JSON bytes; no released snapshots exist.
     Json(JsonValue),
 }
 
-/// Sorted set: member -> score for O(1) score lookup plus an ordered index
-/// for range/rank operations. NaN scores are rejected at the command layer
-/// (Redis errors on NaN), so OrderedFloat is total here.
+/// Member -> score, plus an ordered index for range/rank.
+/// NaN is rejected at the command layer, so OrderedFloat is total.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ZSet {
     pub scores: HashMap<Bytes, f64>,
@@ -64,22 +56,14 @@ impl ZSet {
     }
 }
 
-/// Vector set (Phase 6a): fixed-dimension f32 embeddings by item name.
-/// Flat brute-force similarity; HNSW only if measured latency demands it.
-///
-/// Phase 6a2: lazily built HNSW over L2-normalized embeddings accelerates
-/// bounded top-K queries on large sets (ANN candidates + exact cosine
-/// rerank). The index is a transient cache: excluded from bincode (old RDBs
-/// stay loadable both ways), from WATCH fingerprints, and from memory
-/// accounting; any mutation drops it for lazy rebuild on next search.
+/// Fixed-dimension f32 embeddings per item. The HNSW index is a transient
+/// cache: skipped by serde, dropped on mutation, rebuilt on the next search.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Vector {
     pub dim: usize,
     pub items: HashMap<Bytes, Vec<f32>>,
     #[serde(skip)]
-    // Boxed: the map struct is ~90 bytes and Value is stored inline in every
-    // Entry — an inline index would double the per-key cost of the whole
-    // database (measured: Value 160 -> 80 bytes with the box).
+    // Boxed: Value is stored inline in every Entry.
     hnsw: Option<Box<instant_distance::HnswMap<NormVec, Bytes>>>,
 }
 
@@ -108,9 +92,7 @@ impl std::fmt::Debug for Vector {
     }
 }
 
-/// L2-normalized embedding for the HNSW index. Cosine ordering equals
-/// euclidean ordering on unit vectors; distance is 1 - dot (zero-norm
-/// vectors stay zero, distance 1.0 from everything, like `cosine`).
+/// L2-normalized embedding; cosine ordering equals euclidean ordering.
 #[derive(Clone)]
 struct NormVec(Vec<f32>);
 
@@ -137,12 +119,8 @@ enum JsonSeg {
     Index(usize),
 }
 
-/// JSON document wrapper (Phase 6b).
-///
-/// Custom serde impls: bincode cannot `deserialize_any`, so a bare
-/// serde_json::Value would serialize but never load back — one JSON key
-/// would poison the whole RDB snapshot. We store canonical JSON bytes
-/// instead (proptest: value_bincode_roundtrip).
+/// JSON document stored as canonical JSON bytes: bincode cannot
+/// deserialize a bare `serde_json::Value` (no `deserialize_any`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonValue(pub serde_json::Value);
 
@@ -162,8 +140,7 @@ impl<'de> serde::Deserialize<'de> for JsonValue {
     }
 }
 
-/// Time series (Phase 6c): timestamp-ms -> sample. Duplicate timestamps
-/// overwrite (last wins); labels are matched by TS.MRANGE FILTER.
+/// Timestamp-ms -> sample. Duplicate timestamps overwrite.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Series {
     pub points: BTreeMap<i64, f64>,
@@ -185,8 +162,7 @@ pub type StreamId = (u64, u64);
 pub type StreamFields = Vec<(Bytes, Bytes)>;
 pub type StreamEntry = (StreamId, StreamFields);
 
-/// Stream: entry-id -> field list. Minimal Phase 2g surface;
-/// consumer groups arrive in Phase 4.
+/// Entry-id -> fields.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stream {
     pub entries: BTreeMap<StreamId, StreamFields>,
@@ -304,7 +280,6 @@ fn mono_ms() -> u64 {
 }
 
 /// Cheap xorshift for probabilistic counters (quality irrelevant here).
-/// ponytail: no `rand` dependency for a coin flip.
 fn fast_rand(bound: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
@@ -421,9 +396,7 @@ pub enum DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
-/// Format float Redis-style (shortest round-trip).
-/// ponytail: f64::to_string matches Redis %.17Lg except exponent notation
-/// (1e21 vs 1e+21) — verify against valkey differentially later.
+/// Shortest round-trip float, matching Redis except exponent notation.
 pub fn format_float(f: f64) -> String {
     f.to_string()
 }
@@ -436,8 +409,7 @@ pub enum SetOp {
     Diff,
 }
 
-/// Tiny xorshift RNG for SRANDMEMBER/SPOP sampling (quality irrelevant here).
-/// ponytail: no `rand` dependency for uniform sampling; switch if crypto needed (never here).
+/// Tiny xorshift RNG for sampling.
 struct XorShift64(u64);
 
 impl XorShift64 {
@@ -638,9 +610,7 @@ pub struct SetOpts {
     pub keep_ttl: bool,
 }
 
-/// Secondary index (Phase 6d): one hash FIELD's values -> keys holding
-/// them. Definitions live here; content is maintained on every hash write
-/// and rebuilt by backfill scan on CREATE (and RDB load).
+/// One hash field value -> keys holding it.
 #[derive(Debug, Default)]
 pub struct SecIndex {
     pub field: Bytes,
@@ -673,8 +643,7 @@ impl Db {
         Instant::now()
     }
 
-    /// Per-entry overhead: dictEntry + robj + key SDS + allocator slack.
-    /// Calibrated by test against the allocator (documented approximation).
+    /// Estimated per-entry overhead (dict entry, object header, key buffer).
     pub const ENTRY_OVERHEAD: u64 = 128;
 
     /// Estimated bytes of a value (sums containers; call only on insert or
@@ -1384,7 +1353,7 @@ impl Db {
         Ok(Some(el))
     }
 
-    // ---------- Secondary indexes (Phase 6d) ----------
+    // Secondary indexes
 
     /// Move one hash field's membership: out of the old value's set, into
     /// the new one. Either side None skips that half. No-op when no index
@@ -2279,7 +2248,7 @@ impl Db {
     }
 
     /// ZRANK (rev=false) / ZREVRANK. O(n) scan over the ordered index.
-    /// ponytail: BTreeMap has no order statistics; acceptable until benchmarks say otherwise.
+    /// Rank is O(n): BTreeMap has no order statistics.
     pub fn zrank(&self, key: &[u8], member: &[u8], rev: bool) -> DbResult<Option<usize>> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);
@@ -2483,7 +2452,7 @@ impl Db {
         }
     }
 
-    // ---------- Vectors (Phase 6a, flat brute-force) ----------
+    // Vectors
     /// Cosine similarity in f64 (f32 inputs; zero-norm → 0.0, never NaN).
     fn cosine(a: &[f32], b: &[f32]) -> f64 {
         let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
@@ -2723,7 +2692,7 @@ impl Db {
         }
     }
 
-    // ---------- JSON (Phase 6b, single-path subset) ----------
+    // JSON
 
     /// Parse `$`, `$.a.b`, `$[0]`, `$.a[0].b`, `$["a b"]`.
     /// Missing `$` prefix or garbage -> None.
@@ -2985,7 +2954,7 @@ impl Db {
         }))
     }
 
-    // ---------- Time series (Phase 6c) ----------
+    // Time series
 
     /// Aggregate one bucket of samples.
     fn ts_fold(agg: TsAgg, pts: &[(i64, f64)]) -> f64 {
@@ -3594,7 +3563,7 @@ impl Db {
     // ---------- Eviction ----------
 
     /// Reservoir-sample up to `n` live keys (bounded scan, no global state).
-    /// Slight bias toward early buckets; acceptable for approximated policies.
+    /// Over-samples early buckets; eviction is approximate.
     fn eviction_sample(&self, n: usize, volatile_only: bool) -> Vec<Candidate> {
         use std::sync::atomic::Ordering::Relaxed;
         let now = Self::now();
@@ -3733,8 +3702,7 @@ impl Db {
     }
 
     /// Point-in-time-ish snapshot for persistence: (key, value, TTL remaining in ms).
-    /// Already-expired entries are skipped. Concurrent writes may interleave
-    /// (fuzzy snapshot — documented limitation, same trade-off as forkless RDB).
+    /// Concurrent writes may interleave (fuzzy snapshot).
     pub fn snapshot(&self) -> Vec<SnapshotEntry> {
         let now = Self::now();
         self.map
@@ -3800,7 +3768,7 @@ impl Db {
 
     /// Fingerprint for WATCH: (value hash, has-TTL). Computed only for watched
     /// keys, so the hot path pays nothing. None when the key is missing/expired.
-    /// Limitation: a TTL rewrite with no value change is invisible (documented).
+    /// A TTL-only change is invisible.
     pub fn fingerprint(&self, key: &[u8]) -> Option<(u64, bool)> {
         let key = Bytes::copy_from_slice(key);
         self.expire_if_needed(&key);

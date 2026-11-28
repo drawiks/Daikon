@@ -1,28 +1,19 @@
-//! WASM scripts (Phase 6f): wasmi interpreter + fuel metering.
+//! WASM scripting via wasmi, with fuel metering. Callers hold the write guard.
 //!
-//! `EVALWASM blob numkeys [key ...] [arg ...]` compiles the module, links
-//! two host calls and invokes exported `run() -> i32` (its return is the
-//! integer reply). Guest ABI (all i32, linear memory):
-//!
-//! - `db_get(kptr, klen, outptr, outcap) -> n`: copy value to guest memory,
-//!   returns bytes written, -1 when missing (or non-string), -2 when the
-//!   output buffer is too small.
-//! - `db_set(kptr, klen, vptr, vlen) -> 0`: store a string value (journaled
-//!   as SET for AOF); -1 on OOB access.
-//!
-//! No TTL/pubsub/expiry access, no WASI, no module cache (compile per call).
-//!
-//! Fuel caps infinite loops; atomicity comes from the caller's write lock
-//! (same discipline as EVAL).
+//! Guest ABI (i32, linear memory): `env.db_get(kptr, klen, outptr, outcap)`
+//! copies a string value into guest memory (-1 missing, -2 buffer too small);
+//! `env.db_set(kptr, klen, vptr, vlen)` stores a string (journaled as SET).
+//! The exported `run() -> i32` return value is the integer reply.
+//! No WASI, no TTL/pubsub access, module compiled per call.
 
 use bytes::{Bytes, BytesMut};
 use daikon_protocol::Frame;
 use std::sync::Arc;
 use wasmi::{Caller, Engine, Linker, Memory, Module, Store};
 
-/// Max accepted module size (DoS guard; scripts are small).
+/// Maximum accepted module size.
 pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
-/// Fuel per call (roughly proportional to executed instructions).
+/// Fuel per call.
 pub const FUEL: u64 = 1_000_000;
 
 struct Ctx {
@@ -89,7 +80,7 @@ fn db_set(mut caller: Caller<'_, Ctx>, kptr: i32, klen: i32, vptr: i32, vlen: i3
         daikon_core::Value::Str(val.clone()),
         daikon_core::SetOpts::default(),
     );
-    // Journal the effect as canonical SET (AOF replays data, not code).
+    // The journal holds data, not code.
     let mut out = BytesMut::new();
     daikon_protocol::encode_array(
         &[

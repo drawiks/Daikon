@@ -1,9 +1,5 @@
-//! Waker registry for blocking commands (BLPOP/BRPOP/BLMOVE/BZPOP/XREAD BLOCK).
-//!
-//! A blocked connection registers a oneshot waiter per key *before* its final
-//! pop attempt, so no wake-up can be missed: a push either lands before the
-//! pop (fast path hits) or after registration (wake fires). Spurious wakes
-//! are harmless — the waiter always re-pops and re-registers.
+//! Waker registry for blocking commands: one oneshot waiter per key,
+//! registered before the final pop attempt.
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -30,7 +26,7 @@ pub struct Blockers {
 }
 
 impl Blockers {
-    /// Register a waiter; returns the wake channel. Call BEFORE the final pop attempt.
+    /// Register before the final pop attempt.
     pub fn wait(&self, kind: WaitKind, conn: u64, key: &Bytes) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         self.map
@@ -40,7 +36,7 @@ impl Blockers {
         rx
     }
 
-    /// Remove all waiters of a connection on a key (all exit paths must call this).
+    /// Every exit path must unregister.
     pub fn unwait(&self, kind: WaitKind, conn: u64, key: &Bytes) {
         let k = (kind, key.clone());
         if let Some(mut v) = self.map.get_mut(&k) {

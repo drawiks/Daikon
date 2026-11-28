@@ -1,5 +1,4 @@
-//! RESP2 protocol: streaming parser (check-then-parse, no partial allocations)
-//! and encoder.
+//! RESP2 parser and encoder.
 
 use bytes::{Buf, Bytes, BytesMut};
 use thiserror::Error;
@@ -14,7 +13,7 @@ pub enum ProtoError {
 
 pub type ProtoResult<T> = Result<T, ProtoError>;
 
-/// RESP frame. `Bytes` payloads allow zero-copy extraction from the read buffer.
+/// RESP frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Simple(String),
@@ -74,9 +73,8 @@ impl Parser {
             b':' => self.parse_integer(pos),
             b'$' => self.parse_bulk(pos),
             b'*' => self.parse_array(pos),
-            // RESP3 null is exactly `_\r\n` (3 bytes). It MUST consume:
-            // a zero-width frame lets `%<huge>\r\n_` or `*<huge>\r\n_`
-            // loop `count` times without progress (fuzzing found the OOM).
+            // `_\r\n` must consume; a zero-width frame lets `%<n>\r\n_`
+            // loop `n` times without progress.
             b'_' => {
                 if self.buf.len() < *pos + 3 {
                     return Ok(None); // need more data
@@ -88,11 +86,11 @@ impl Parser {
                 Ok(Some(Frame::Null))
             }
             b'%' => self.parse_map(pos),
-            // Other RESP3 sigils are rejected honestly (documented gap).
+            // Other RESP3 sigils are rejected.
             b'|' | b'>' | b',' | b'(' | b'=' | b'#' | b'!' => {
                 Err(ProtoError::Protocol("unsupported RESP3 type"))
             }
-            // RESP2 inline command: raw text line, split on whitespace (telnet compat)
+            // Inline command: raw text line split on whitespace.
             _ => self.parse_inline(pos),
         }
     }
@@ -140,11 +138,11 @@ impl Parser {
             return Ok(Some(Frame::Null));
         }
         let len = len as usize;
-        // data + CRLF must be present
+
         if self.buf.len() < *pos + len + 2 {
             return Ok(None);
         }
-        // ponytail: copies value bytes; switch to freeze()+slice zero-copy when buffer pooling lands
+        // Copies the payload; zero-copy returns when buffer pooling lands.
         let data = Bytes::copy_from_slice(&self.buf[*pos..*pos + len]);
         *pos += len;
         if self.buf[*pos] != b'\r' || self.buf[*pos + 1] != b'\n' {
@@ -184,8 +182,7 @@ impl Parser {
         if count < 0 {
             return Ok(Some(Frame::Null));
         }
-        // count is attacker-controlled: never multiply before clamping
-        // (fuzz_parse: %888888888888888880 overflowed i64 here).
+        // Count is attacker-controlled: clamp before multiplying.
         let mut pairs = Vec::with_capacity(count.min(1024) as usize * 2);
         for _ in 0..count {
             let (Some(k), Some(v)) = (self.parse(pos)?, self.parse(pos)?) else {
@@ -248,12 +245,10 @@ pub fn encode_array(items: &[Frame], out: &mut BytesMut) {
     }
 }
 
-/// Render `<prefix><digits>\r\n` straight into the output buffer.
-/// Stack-only: no allocation per frame (hot path for LRANGE/ZRANGE/etc).
+/// Write `<prefix><digits>\r\n` without allocating (hot path).
 fn encode_int(prefix: u8, n: i64, out: &mut BytesMut) {
     let mut buf = [0u8; 32];
-    // CRLF occupies the last two bytes; digits grow right-to-left before them.
-    // i64 needs at most 19 digits + sign; 32-byte scratch always suffices.
+    // Digits grow right-to-left into a 32-byte scratch (19 digits + sign).
     let mut i = buf.len() - 2;
     buf[i] = b'\r';
     buf[i + 1] = b'\n';
@@ -299,15 +294,13 @@ mod tests {
 
     #[test]
     fn resp3_null_consumes_and_cannot_stall() {
-        // Regression (fuzz_aof OOM): `_` used to return a frame without
-        // consuming bytes, so `%<huge>\r\n_...` looped `count` times.
+        // `_` must consume bytes: `%<huge>\r\n_...` would otherwise loop.
         let mut p = Parser::new();
         p.buffer_mut().extend_from_slice(b"_\r\n");
         assert_eq!(p.next_frame().unwrap(), Some(Frame::Null));
         assert_eq!(p.next_frame().unwrap(), None);
 
-        // Map with a huge declared count but only one real pair: stalls
-        // after consuming the pair, allocating at most the clamped capacity.
+        // Huge declared count with one real pair stalls after the clamp.
         let mut p = Parser::new();
         p.buffer_mut()
             .extend_from_slice(b"%100000000\r\n_\r\n_\r\n");
@@ -326,8 +319,7 @@ mod tests {
 
     #[test]
     fn map_huge_count_does_not_overflow() {
-        // Regression from fuzz_parse: `%888888888888888880` panicked in
-        // `count * 2` (i64 overflow) before the capacity clamp.
+        // Huge count must not overflow `count * 2` before the clamp.
         let mut p = Parser::new();
         p.buffer_mut().extend_from_slice(b"%888888888888888880\r\n");
         // No pairs present: the parser asks for more data, never panics.
@@ -358,7 +350,7 @@ mod tests {
 
     #[test]
     fn streaming_partial() {
-        // Feed in two chunks; frame only completes after the second.
+        // Frame completes only after the second chunk.
         let mut p = Parser::new();
         p.buffer_mut().extend_from_slice(b"$5\r\nhel");
         assert!(p.next_frame().unwrap().is_none());

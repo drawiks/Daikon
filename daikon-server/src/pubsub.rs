@@ -1,9 +1,6 @@
-//! Pub/Sub broker: channel + pattern subscriptions over per-connection queues.
-//!
-//! Each subscription registers the connection's `mpsc` sender; PUBLISH fans
-//! out to live receivers and prunes dead ones. Delivery is at-most-once per
-//! connection (deduped across channel + pattern matches); slow consumers can
-//! fall behind (unbounded queue — Redis instead disconnects them; noted gap).
+//! Channel and pattern subscriptions over per-connection queues.
+//! PUBLISH prunes dead receivers. Queues are unbounded: slow consumers fall
+//! behind instead of being disconnected.
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -82,9 +79,7 @@ impl Broker {
         }
     }
 
-    /// Publish; returns the number of deliveries. A connection subscribed
-    /// both directly and via a matching pattern receives twice (message +
-    /// pmessage), like Redis. Dead receivers are pruned opportunistically.
+    /// Deliveries count. Channel and pattern matches both deliver.
     pub fn publish(&self, channel: &Bytes, payload: &Bytes) -> usize {
         let mut delivered = 0;
         let mut dead: Vec<u64> = Vec::new();
@@ -106,7 +101,7 @@ impl Broker {
         for id in dead {
             self.unsubscribe(id, channel);
         }
-        // Collect pattern targets first (can't mutate the map under iter guards).
+        // Collect first: iteration guards forbid mutation.
         let mut pts: Vec<(u64, mpsc::UnboundedSender<PushMsg>, Bytes)> = Vec::new();
         for entry in self.patterns.iter() {
             if glob_match(entry.key(), channel) {

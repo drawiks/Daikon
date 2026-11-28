@@ -37,9 +37,7 @@ fn encode_push(msg: &PushMsg, out: &mut BytesMut) {
     encode(&frame, out);
 }
 
-/// Per-connection loop: read frames, execute, write responses, deliver pushes.
-/// Pipelining works naturally: multiple frames per read batch produce
-/// multiple responses written in one syscall.
+/// Read frames, execute, write responses, deliver pushes.
 pub async fn run<S>(stream: S, peer: String, app: Arc<App>) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -83,9 +81,8 @@ where
                         close = true;
                         break;
                     }
-                    // Blocking commands run on the async path (they await);
-                    // never while MULTI is active or subscribed (normal dispatch
-                    // rejects them there with an error).
+                    // Blocking path; normal dispatch rejects it inside
+                    // MULTI or SUBSCRIBE.
                     if !state.in_multi()
                         && !state.subscribed()
                         && crate::blocking::is_blocking(&frame)
@@ -118,8 +115,7 @@ where
                         continue;
                     }
                     let (replies, logs) = crate::dispatch::execute(app, state, frame);
-                    // Successful mutations bump dirty (save points) and feed
-                    // the AOF journal when enabled.
+                    // Mutations bump dirty and feed the journal.
                     for log in logs {
                         app.dirty.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // Clone the handle so no mutex guard crosses the await.
@@ -165,9 +161,8 @@ where
             wr.write_all(out).await?;
             out.clear();
         }
-        // Need more data. read_buf fills only existing spare capacity and
-        // returns 0 when the buffer is full — reserve so a full buffer is
-        // never mistaken for EOF.
+        // Reserve: a full buffer returns 0 from read_buf, which must not be
+        // mistaken for EOF.
         parser.buffer_mut().reserve(16 * 1024);
         tokio::select! {
             res = rd.read_buf(parser.buffer_mut()) => {

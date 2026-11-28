@@ -1,4 +1,4 @@
-//! Per-connection session state: subscriptions (4a), transaction queue (4b).
+//! Per-connection session state.
 
 use bytes::Bytes;
 use daikon_protocol::Frame;
@@ -11,9 +11,9 @@ pub struct ConnState {
     pub id: u64,
     /// Remote peer address (for CLIENT LIST / SLOWLOG).
     pub peer: String,
-    /// Selected database index (SELECT); single shared DB underneath.
+    /// Selected index (SELECT); one shared keyspace.
     pub db_index: u64,
-    /// Registered client info (None for internal sessions: replay, Lua dummy).
+    /// Client info; `None` for internal sessions.
     pub client: Option<std::sync::Arc<crate::app::ClientInfo>>,
     /// Authenticated user (None = default user, resolved per command).
     pub user: Option<std::sync::Arc<crate::acl::AclUser>>,

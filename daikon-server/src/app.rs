@@ -1,5 +1,4 @@
-//! Daikon server: sharded in-memory RESP store.
-//! # ponytail: tokio per-connection tasks over one shared Db; thread-per-core pinned shards in Phase 2
+//! Server runtime: shared store, connection tasks, background jobs.
 
 use crate::config::Config;
 use std::sync::Arc;
@@ -28,9 +27,7 @@ pub struct App {
     pub scripts: crate::scripting::ScriptCache,
     /// Waker registry for blocking commands.
     pub blockers: crate::blockers::Blockers,
-    /// Global atomicity lock: normal commands hold the shared guard, EVAL and
-    /// EXEC hold it exclusively. All critical sections are synchronous
-    /// (no .await under guard), so no deadlock is possible.
+    /// Shared for commands, exclusive for EXEC/EVAL; no guard crosses an await.
     pub atomic_lock: parking_lot::RwLock<()>,
     /// Total commands executed (INFO stats).
     pub total_commands: AtomicU64,
@@ -343,21 +340,11 @@ impl App {
             match res {
                 Ok(Ok(stats)) => {
                     app.last_save.store(now_unix(), Ordering::Relaxed);
-                    // Manual CAS: fetch_update is deprecated on new rustc
-                    // and try_update is above our MSRV.
-                    let mut cur = app.dirty.load(Ordering::SeqCst);
-                    loop {
-                        let next = cur.saturating_sub(dirty_at_start);
-                        match app.dirty.compare_exchange(
-                            cur,
-                            next,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        ) {
-                            Ok(_) => break,
-                            Err(actual) => cur = actual,
-                        }
-                    }
+                    let _ = app
+                        .dirty
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
+                            Some(d.saturating_sub(dirty_at_start))
+                        });
                     tracing::info!(keys = stats.keys, bytes = stats.bytes, "BGSAVE complete");
                 }
                 Ok(Err(e)) => tracing::error!(%e, "BGSAVE failed"),
@@ -419,8 +406,7 @@ impl App {
 
 /// Accept loop on a pre-bound listener (tests bind port 0 to avoid races).
 pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<()> {
-    // Load RDB snapshot before accepting clients. A corrupt snapshot refuses
-    // startup (same discipline as Redis) — silent data loss is worse.
+    // A corrupt snapshot refuses startup.
     match daikon_persistence::load(&app.db, &app.rdb_path()) {
         Ok(stats) if stats.keys > 0 => {
             app.last_save.store(now_unix(), Ordering::Relaxed);
@@ -439,9 +425,7 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
         }
     }
 
-    // AOF journal: validate policy, replay the log over the RDB base, then
-    // open the writer in append mode. Replay errors are fatal (same
-    // discipline as RDB); a torn tail was already truncated with a warning.
+    // Replay the AOF over the RDB base, then open the writer.
     if app.cfg.appendonly {
         let policy =
             daikon_persistence::FsyncPolicy::parse(&app.cfg.appendfsync).ok_or_else(|| {
@@ -459,8 +443,8 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
             })?;
         for cmd in &cmds {
-            // Replay runs outside any session: dummy state (AOF never holds
-            // subscribe/transaction commands, so it stays untouched).
+            // Replay uses a dummy session; the AOF never holds subscribe
+            // or transaction commands.
             let mut dummy = crate::session::ConnState::new(0);
             let (replies, _) = crate::commands::execute(
                 &app,
@@ -585,9 +569,8 @@ pub async fn serve_on(listener: TcpListener, app: Arc<App>) -> std::io::Result<(
     }
 }
 
-/// Redis protected-mode: passwordless + non-loopback bind → refuse remote
-/// peers with DENIED (loopback always allowed). Returns the full error
-/// line to send, or None when the connection may proceed.
+/// Protected mode: passwordless and non-loopback bind refuses remote peers.
+/// Returns the error line to send, or `None` to proceed.
 pub fn protected_deny(app: &App, peer: &std::net::SocketAddr) -> Option<String> {
     if !app.cfg.protected_mode || peer.ip().is_loopback() {
         return None;
@@ -637,8 +620,7 @@ pub async fn serve_tls_on(listener: TcpListener, app: Arc<App>) -> std::io::Resu
             break;
         };
         socket.set_nodelay(true).ok();
-        // Protected-mode applies pre-handshake (deny with a bare close; the
-        // client cannot parse plaintext before TLS is established).
+        // Deny pre-handshake: a plaintext error cannot reach a TLS client.
         if protected_deny(&app, &peer).is_some() {
             tracing::debug!(%peer, "TLS connection denied by protected mode");
             continue;
@@ -664,7 +646,7 @@ pub async fn serve_tls_on(listener: TcpListener, app: Arc<App>) -> std::io::Resu
 /// Build a rustls acceptor from PEM cert chain + private key files.
 fn tls_acceptor(cfg: &Config) -> std::io::Result<tokio_rustls::TlsAcceptor> {
     use std::io::{BufReader, Error as IoError, ErrorKind};
-    // Ring provider (no cmake needed, unlike the default aws-lc-rs).
+    // Ring provider: no cmake, unlike aws-lc-rs.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let fail = |msg: &str| IoError::new(ErrorKind::InvalidInput, format!("TLS: {msg}"));
     if cfg.tls_cert_file.is_empty() || cfg.tls_key_file.is_empty() {

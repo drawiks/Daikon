@@ -1,11 +1,5 @@
-//! Append-only file: command journal with configurable fsync.
-//!
-//! Layout: a flat sequence of canonical RESP arrays (one per mutating command).
-//! TTLs are always logged in absolute form (`PEXPIREAT <unix-ms>`) so replay
-//! time doesn't stretch expirations.
-//!
-//! Crash discipline: a torn tail (incomplete final frame) is truncated with a
-//! warning — better than refusing startup. Mid-file corruption is fatal.
+//! Command journal: canonical RESP arrays, TTLs in absolute form.
+//! A torn tail is truncated; mid-file corruption is fatal.
 
 use bytes::{Bytes, BytesMut};
 use daikon_core::now_ms;
@@ -188,8 +182,7 @@ async fn writer_task(
                 }
             }
             _ = flush_tick.tick() => {
-                // Periodic userspace flush for every policy (bounds loss on
-                // `no`, keeps tail fresh for readers); fsync only on EverySec.
+                // Flush for every policy; fsync only under EverySec.
                 if out.flush().is_err() {
                     tracing::error!(path = %path.display(), "AOF flush failed");
                 }
@@ -203,12 +196,9 @@ async fn writer_task(
     }
 }
 
-/// Decide what (if anything) to journal for an executed command.
-/// `args` is the full command array (name first), `reply` its result.
-///
-/// Rules: errors never logged; conditional-nil writes (failed NX/XX, pops on
-/// missing keys) never logged; relative TTLs translated to absolute
-/// `PEXPIREAT`; everything else mutating re-encoded canonically.
+/// Journal bytes for an executed command, or `None`.
+/// Errors and conditional-nil writes are never logged; relative TTLs become
+/// absolute `PEXPIREAT`.
 pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
     if matches!(reply, Frame::Error(_)) {
         return None;
@@ -312,8 +302,7 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
             }
             Some(out.freeze())
         }
-        // TS.ADD with "*" must absolutize: replay would otherwise stamp a
-        // different server time (same discipline as EXPIRE -> PEXPIREAT).
+        // `*` timestamps must be absolute before replay.
         b"TS.ADD" => match (args.get(1), args.get(2), args.get(3)) {
             (Some(k), Some(t), Some(v)) => {
                 let (Some(k), Some(t), Some(v)) = (as_bulk(k), as_bulk(t), as_bulk(v)) else {
@@ -337,8 +326,7 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
             }
             _ => None,
         },
-        // Index definitions journal canonically (replay backfills content);
-        // SEARCH/LIST are read-only.
+        // Only CREATE/DROP mutate; replay backfills content.
         b"INDEX" => match args.get(1).and_then(as_bulk) {
             Some(sub)
                 if sub.eq_ignore_ascii_case(b"CREATE") || sub.eq_ignore_ascii_case(b"DROP") =>
@@ -348,9 +336,7 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
             }
             _ => None,
         },
-        // ACL user changes are journaled canonically so AOF replay restores
-        // them (Redis persists them via aclfile rewrite; same durability).
-        // Only SETUSER/DELUSER mutate; every other subcommand journals nothing.
+        // Only SETUSER/DELUSER mutate.
         b"ACL" => match args.get(1).and_then(as_bulk) {
             Some(sub)
                 if sub.eq_ignore_ascii_case(b"SETUSER") || sub.eq_ignore_ascii_case(b"DELUSER") =>
@@ -364,8 +350,7 @@ pub fn translate(args: &[Frame], reply: &Frame) -> Option<Bytes> {
             encode_array(args, &mut out);
             Some(out.freeze())
         }
-        // Blocking pops journal as their effective non-blocking op
-        // (timeouts already filtered above via nil replies).
+        // Blocking pops journal as their effective non-blocking op.
         b"BLPOP" | b"BRPOP" => {
             let key = match reply {
                 Frame::Array(items) => match items.first() {
@@ -452,8 +437,7 @@ fn as_bulk(f: &Frame) -> Option<Bytes> {
     }
 }
 
-/// Mutating commands (same set as the server dirty-counter, minus
-/// save-management commands that change no dataset state).
+/// Commands that change dataset state.
 pub fn is_mutating(name: &[u8]) -> bool {
     matches!(
         name,
@@ -515,9 +499,7 @@ pub struct ReplayStats {
     pub truncated_bytes: usize,
 }
 
-/// Parse all complete command frames from an AOF file.
-/// A torn tail (incomplete final frame) is reported via `truncated_bytes`
-/// and skipped; mid-file corruption is an error.
+/// Read complete frames; a torn tail is reported, mid-file corruption errors.
 pub fn read_commands(path: &Path) -> io::Result<(Vec<Vec<Frame>>, ReplayStats)> {
     let data = match std::fs::read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {

@@ -6,9 +6,7 @@ use daikon_core::{DbError, SetOpts, Value};
 use daikon_protocol::Frame;
 use std::sync::Arc;
 
-/// Execute one command frame, returning reply frames plus optional AOF
-/// Execute one command frame: reply frames plus AOF journal chunks
-/// (one per applied mutation).
+/// Execute one command frame: replies plus AOF journal chunks.
 pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Frame>, Vec<Bytes>) {
     let args = match frame {
         Frame::Array(items) => items,
@@ -45,8 +43,8 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         );
     }
 
-    // Auth gate: when the default user has a password, everything except the
-    // handshake commands requires prior AUTH (matches Redis NOAUTH behavior).
+    // NOAUTH gate: with a password on the default user, only the handshake
+    // commands work before AUTH.
     {
         let need_auth = match app.users.get("default") {
             Some(u) => !u.nopass && !u.pass_hashes.is_empty(),
@@ -67,9 +65,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         }
     }
 
-    // Transaction control (never queued, never journaled). AUTH/ACL go
-    // through the table below so arity, MULTI queueing, subscribed-mode
-    // rejection, and AOF translation all apply uniformly.
+    // Transaction control; never queued or journaled.
     match name.as_slice() {
         b"MULTI" => return multi(state, &args[1..]),
         b"EXEC" => return exec_txn(app, state),
@@ -79,7 +75,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         _ => {}
     }
 
-    // Permission check (AUTH/ACL/HELLO/QUIT/RESET/CLIENT bypass by design).
+    // Permission check; AUTH/ACL/HELLO/QUIT/RESET/CLIENT bypass.
     if !matches!(
         name.as_slice(),
         b"AUTH" | b"ACL" | b"HELLO" | b"QUIT" | b"RESET" | b"CLIENT"
@@ -106,8 +102,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         }
     }
 
-    // Table lookup: unknown commands fail fast and poison an open MULTI.
-    // Redis 7 text: ERR unknown command 'X', with args beginning with: 'a' 'b'
+    // Unknown commands poison an open MULTI.
     let Some(def) = lookup(&name) else {
         let mut args_tail = String::new();
         for a in args.iter().skip(1) {
@@ -143,8 +138,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
 
     // Queue everything else while MULTI is active.
     if let Some(cl) = app.cluster.as_ref() {
-        // Cluster slot gate before queueing (MOVED/CROSSSLOT fire at queue
-        // time, like Redis).
+        // Slot gate runs before queueing (MOVED/CROSSSLOT at queue time).
         if let Some(err) = crate::cluster::gate(cl, &name, &args[1..]) {
             if state.in_multi() {
                 state.txn_dirty = true;
@@ -157,8 +151,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         return (vec![Frame::Simple("QUEUED".into())], vec![]);
     }
 
-    // Scripts run exclusively (atomicity); everything else shares the guard.
-    // (EXEC already holds the exclusive guard across its drain.)
+    // Scripts take the exclusive guard; EXEC already holds it.
     if matches!(name.as_slice(), b"EVAL" | b"EVALSHA" | b"EVALWASM") {
         let _guard = app.atomic_lock.write();
         dispatch_frame(app, state, args)
@@ -168,9 +161,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
     }
 }
 
-/// Dispatch one validated command frame: run the handler, translate the AOF
-/// journal bytes. No locking here — callers hold the appropriate guard
-/// (shared for normal commands, exclusive for EXEC/EVAL drains).
+/// Run one validated command; callers hold the appropriate guard.
 pub(crate) fn dispatch_frame(
     app: &Arc<App>,
     state: &mut ConnState,
@@ -180,7 +171,7 @@ pub(crate) fn dispatch_frame(
         return (vec![Frame::Error("ERR bad command format".into())], vec![]);
     };
     let Some(def) = lookup(&upper) else {
-        // Same Redis 7 text as the outer gate (reached via redis.call).
+        // Same text as the outer gate (reached via redis.call).
         let original = match &args[0] {
             Frame::Bulk(b) => b.clone(),
             _ => Bytes::new(),
@@ -214,8 +205,7 @@ pub(crate) fn dispatch_frame(
             vec![],
         );
     }
-    // Memory enforcement before mutating (DEL/FLUSH free memory: exempt).
-    // Evicted keys are journaled as DEL so AOF stays exact.
+    // Evict before mutating; victims are journaled as DEL.
     let mut evict_logs = Vec::new();
     if daikon_persistence::is_mutating(&upper)
         && !matches!(upper.as_slice(), b"DEL" | b"FLUSHDB" | b"FLUSHALL")
@@ -253,7 +243,7 @@ pub(crate) fn dispatch_frame(
     let t0 = std::time::Instant::now();
     let (replies, mut logs) = (def.run)(app, state, rest);
     let micros = t0.elapsed().as_micros() as u64;
-    // Stats + slowlog for every executed command (incl. EXEC/Lua inner calls).
+    // Stats and slowlog include EXEC and script inner calls.
     app.total_commands
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if micros
@@ -279,8 +269,7 @@ pub(crate) fn dispatch_frame(
             .store(crate::app::now_unix(), std::sync::atomic::Ordering::Relaxed);
     }
     logs.extend(evict_logs);
-    // AOF journal: handler-provided chunks (EVAL effects) plus the standard
-    // translation for mutating commands.
+    // Journal: handler chunks (script effects) plus translate().
     if let Some(r) = replies.first()
         && let Some(b) = daikon_persistence::translate(&args, r)
     {
@@ -353,9 +342,7 @@ macro_rules! h {
     };
 }
 
-/// Single source of truth for command names + arity. Unknown commands and
-/// arity violations are rejected here — including at MULTI queue time, which
-/// is what makes EXECABORT exact.
+/// Command names and arity; MULTI queue-time rejection makes EXECABORT exact.
 static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, CommandDef>> =
     std::sync::LazyLock::new(|| {
         let mut m = std::collections::HashMap::new();
@@ -649,8 +636,7 @@ fn exec_txn(app: &Arc<App>, state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
             vec![],
         );
     }
-    // Atomic drain under the exclusive guard: no other writer (or script)
-    // can interleave, and WATCH fingerprints are checked inside.
+    // Atomic drain: WATCH fingerprints are checked under the exclusive guard.
     let _guard = app.atomic_lock.write();
     for (key, recorded) in &state.watched {
         if app.db.fingerprint(key) != *recorded {
@@ -700,8 +686,7 @@ fn echo(args: &[Frame]) -> Frame {
     }
 }
 
-/// SET key value [EX s|PX ms|EXAT ts|PXAT ts|KEEPTTL] [NX|XX]
-/// Supports Redis option grammar minimally (Phase 1): NX, XX, EX, PX, KEEPTTL.
+/// SET key value [EX s|PX ms|KEEPTTL] [NX|XX]
 fn set(app: &Arc<App>, args: &[Frame]) -> Frame {
     let (Some(key), Some(val)) = (
         args.first().and_then(arg_bulk),
@@ -979,9 +964,7 @@ fn pop_list(app: &Arc<App>, args: &[Frame], left: bool) -> Frame {
     }
 }
 
-// ---------- Blocking commands, synchronous non-blocking form ----------
-// Used when blocking commands run where waiting is impossible (inside MULTI
-// drain): single pop attempt, empty -> NullArray (matches Redis/Valkey).
+// Sync form of blocking commands (MULTI drain): one attempt, empty -> NullArray.
 
 fn parse_block_timeout(args: &[Frame]) -> Option<()> {
     let raw = args.last().and_then(arg_bulk)?;
@@ -2169,7 +2152,7 @@ fn bitpos(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-// ---------- Streams (minimal: no consumer groups, no BLOCK) ----------
+// Streams (no consumer groups, no BLOCK)
 
 fn format_stream_id(id: (u64, u64)) -> Bytes {
     Bytes::from(format!("{}-{}", id.0, id.1).into_bytes())
@@ -2714,7 +2697,7 @@ fn evalsha_cmd(app: &Arc<App>, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
     eval_run(app, b"EVALSHA", args)
 }
 
-/// EVAL / EVALSHA. Caller holds the global write guard (atomicity).
+/// EVAL / EVALSHA; caller holds the write guard.
 fn eval_run(app: &Arc<App>, name: &[u8], args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
     let cmd_name = if name == b"EVAL" { "eval" } else { "evalsha" };
     if args.len() < 2 {
@@ -2827,7 +2810,7 @@ fn script_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-// ---------- Observability & connection (5a) ----------
+// Observability and connection
 
 fn info(app: &Arc<App>, args: &[Frame]) -> Frame {
     let section = args
@@ -2977,7 +2960,7 @@ fn client_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Vec<Fram
             }
         }
         b"SETINFO" => {
-            // Library identification (redis-py etc.): accept, ignore details.
+            // Library identification is accepted and ignored.
             if args.len() != 3 {
                 return vec![Frame::Error(
                     "ERR wrong number of arguments for 'client|setinfo' command".into(),
@@ -3139,9 +3122,7 @@ fn config_all(app: &Arc<App>) -> Vec<(String, String)> {
             "requirepass".into(),
             match app.users.get("default") {
                 Some(u) if !u.nopass && !u.pass_hashes.is_empty() => {
-                    // Redis-compatible: password readable via CONFIG (needs
-                    // CONFIG permission, which locked-down users lack). The
-                    // hash is not reversible; report that auth is set.
+                    // The hash is not reversible: report that a password is set.
                     "<set>".into()
                 }
                 _ => "".into(),
@@ -3255,7 +3236,7 @@ fn select_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Frame {
     if idx != 0 && app.cluster.is_some() {
         return Frame::Error("ERR SELECT is not allowed in cluster mode".into());
     }
-    // Single shared database (documented simplification).
+    // All indexes share one keyspace.
     state.db_index = idx as u64;
     Frame::Simple("OK".into())
 }
@@ -3264,7 +3245,7 @@ fn reset_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Frame {
     if !args.is_empty() {
         return Frame::Error("ERR wrong number of arguments for 'reset' command".into());
     }
-    // Leave subscribed mode, drop the transaction, forget watches.
+    // Leave subscribed mode, drop the transaction and watches.
     let subs = std::mem::take(&mut state.subs);
     let psubs = std::mem::take(&mut state.psubs);
     app.pubsub.remove_conn(state.id, &subs, &psubs);
@@ -3297,8 +3278,7 @@ fn hello(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> Frame {
                 continue;
             }
             _ if flag.as_slice() == b"AUTH" => {
-                // HELLO ... AUTH user pass | AUTH pass (default user). A
-                // following SETNAME flag disambiguates the single-pass form.
+                // AUTH user pass or AUTH pass; SETNAME disambiguates.
                 let Some(a) = args.get(i + 1).and_then(arg_bulk) else {
                     return Frame::Error("ERR syntax error".into());
                 };
@@ -3384,7 +3364,7 @@ fn keys_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
     Frame::Array(keys.into_iter().map(Frame::Bulk).collect())
 }
 
-// ---------- ACL (5b MVP) ----------
+// ACL
 
 fn auth_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
     let (username, password) = match args.len() {
@@ -3411,8 +3391,7 @@ fn auth_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame
             (String::from_utf8_lossy(&u).into_owned(), p)
         }
         _ => {
-            // Matches Redis: excess AUTH arguments are a syntax error
-            // (bare AUTH is still caught by the table arity check).
+            // Excess AUTH arguments are a syntax error; bare AUTH fails arity.
             return (vec![Frame::Error("ERR syntax error".into())], vec![]);
         }
     };
@@ -3439,9 +3418,7 @@ fn acl_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>
             vec![],
         );
     };
-    // ACL command itself requires the acl privilege... MVP: any authenticated
-    // (or open-mode) connection may manage users; NOPERM gate above already
-    // enforces command allowlists. WHOAMI works pre-auth (needed for probing).
+    // Any connection that passed the NOPERM gate may manage users.
     match sub.to_ascii_uppercase().as_slice() {
         b"WHOAMI" => {
             if !args[1..].is_empty() {
@@ -3684,7 +3661,7 @@ fn acl_cmd(app: &Arc<App>, state: &mut ConnState, args: &[Frame]) -> (Vec<Frame>
     }
 }
 
-// ---------- Vectors (6a, flat) ----------
+// Vectors
 
 /// Raw f32 LE bytes -> embedding. Rejects empty, ragged, and non-finite.
 fn parse_vector(raw: &[u8]) -> Option<Vec<f32>> {
@@ -3807,7 +3784,7 @@ fn vcard(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-// ---------- JSON (6b, single-path subset) ----------
+// JSON
 
 fn json_path_err(e: daikon_core::DbError) -> Frame {
     match e {
@@ -3893,7 +3870,7 @@ fn json_type(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-// ---------- Time series (6c) ----------
+// Time series
 
 /// "-" / "+" (unbounded) or integer. None = invalid.
 fn ts_bound(b: &Bytes) -> Option<Option<i64>> {
@@ -4088,7 +4065,7 @@ fn ts_mrange(app: &Arc<App>, args: &[Frame]) -> Frame {
     )
 }
 
-// ---------- Secondary indexes (6d) ----------
+// Secondary indexes
 
 fn index_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
     let Some(sub) = args.first().and_then(arg_bulk) else {
@@ -4170,10 +4147,9 @@ fn index_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-// ---------- PITR (6e): BACKUP / RESTORE ----------
+// PITR: BACKUP / RESTORE
 
-/// Backup names double as timestamps (default: unix seconds). Strict
-/// charset: the name becomes a filename, traversal is not negotiable.
+/// Backup names are timestamps by default; strict charset (they become files).
 fn backup_name(raw: &[u8]) -> Option<String> {
     if raw.is_empty() || raw.len() > 64 {
         return None;
@@ -4211,7 +4187,7 @@ fn restore(app: &Arc<App>, args: &[Frame]) -> Frame {
         return Frame::Error("ERR wrong number of arguments for 'restore' command".into());
     };
     if app.cfg.appendonly {
-        // The AOF journal would replay newer writes on top of the restore.
+        // The journal would replay newer writes over the restore.
         return Frame::Error("ERR RESTORE requires appendonly no".into());
     }
     let spec = String::from_utf8_lossy(&spec).into_owned();
@@ -4225,8 +4201,7 @@ fn restore(app: &Arc<App>, args: &[Frame]) -> Frame {
             Err(_) => return Frame::Error("ERR no such backup".into()),
         },
     };
-    // Full switch: definitions from the file win (stale ones dropped).
-    // Snapshot first: a corrupt backup must not vaporize live data.
+    // Snapshot first: a corrupt backup must not destroy live data.
     let snap = app.db.snapshot();
     let defs: Vec<(String, Bytes)> = app
         .db
@@ -4321,11 +4296,9 @@ fn evalwasm_cmd(app: &Arc<App>, args: &[Frame]) -> (Vec<Frame>, Vec<Bytes>) {
     }
 }
 
-// ---------- Modules API (6g, minimal subset) ----------
+// Modules API
 
-/// Built-in feature modules: the Phase 6 data types, each a "module" in
-/// the Redis MODULE LIST sense. Dynamic .so loading is not supported in
-/// this build (honest error, no fake load).
+/// Built-in feature modules; shared-object loading is not supported.
 fn builtin_modules() -> Vec<(&'static str, u64)> {
     vec![
         ("vector", 1),
@@ -4383,7 +4356,7 @@ fn module_cmd(_app: &Arc<App>, args: &[Frame]) -> Frame {
     }
 }
 
-// ---------- Memory introspection (7.4) ----------
+// Memory introspection
 
 /// MEMORY USAGE key | MEMORY STATS
 fn memory_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {

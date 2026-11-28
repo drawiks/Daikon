@@ -1,9 +1,4 @@
-//! Memory introspection (7.4): real allocator numbers next to the Db model.
-//!
-//! The Db tracks an estimated `used_bytes` model (per-entry estimates +
-//! ENTRY_OVERHEAD). jemalloc knows the truth: bytes actually allocated,
-//! active pages, metadata overhead and resident size. Both are exposed so
-//! operators can see the gap instead of guessing.
+//! Allocator measurements next to the Db `used_bytes` model.
 
 use tikv_jemalloc_ctl::{epoch, stats};
 
@@ -25,7 +20,7 @@ pub struct MemSnapshot {
 }
 
 impl MemSnapshot {
-    /// Fragmentation: resident vs allocated (Redis calls it mem_fragmentation_ratio).
+    /// Resident vs allocated (`mem_fragmentation_ratio`).
     pub fn fragmentation_ratio(&self) -> f64 {
         if self.allocated == 0 {
             1.0
@@ -34,7 +29,7 @@ impl MemSnapshot {
         }
     }
 
-    /// Model accuracy: how far the Db model is from the real allocation.
+    /// Db model vs real allocation.
     pub fn model_ratio(&self) -> f64 {
         if self.allocated == 0 {
             1.0
@@ -72,7 +67,7 @@ pub fn snapshot(model: u64, keys: u64) -> MemSnapshot {
     }
 }
 
-/// Redis-style MEMORY STATS payload (bulk string, "name:value" lines).
+/// MEMORY STATS payload (`name:value` lines).
 pub fn stats_text(s: &MemSnapshot) -> String {
     format!(
         "allocated_bytes:{}\r\nactive_bytes:{}\r\nmetadata_bytes:{}\r\nrss_bytes:{}\r\n\
