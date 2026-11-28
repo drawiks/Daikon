@@ -20,11 +20,15 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         Some(Frame::Bulk(b)) => b.clone(),
         _ => return (vec![Frame::Error("ERR bad command format".into())], vec![]),
     };
-    let name = cmd.to_ascii_uppercase();
+    let (name_buf, name_len) = match upper_name(&cmd) {
+        Some(v) => v,
+        None => return unknown_command(&cmd, &args, state),
+    };
+    let name = &name_buf[..name_len];
     // Subscribed mode: only the (P)SUBSCRIBE family, PING, QUIT and RESET.
     if state.subscribed()
         && !matches!(
-            name.as_slice(),
+            name,
             b"SUBSCRIBE"
                 | b"UNSUBSCRIBE"
                 | b"PSUBSCRIBE"
@@ -53,10 +57,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
         let authed = state.user.is_some();
         if need_auth
             && !authed
-            && !matches!(
-                name.as_slice(),
-                b"AUTH" | b"HELLO" | b"QUIT" | b"RESET" | b"CLIENT"
-            )
+            && !matches!(name, b"AUTH" | b"HELLO" | b"QUIT" | b"RESET" | b"CLIENT")
         {
             return (
                 vec![Frame::Error("NOAUTH Authentication required.".into())],
@@ -66,7 +67,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
     }
 
     // Transaction control; never queued or journaled.
-    match name.as_slice() {
+    match name {
         b"MULTI" => return multi(state, &args[1..]),
         b"EXEC" => return exec_txn(app, state),
         b"DISCARD" => return discard(state),
@@ -77,7 +78,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
 
     // Permission check; AUTH/ACL/HELLO/QUIT/RESET/CLIENT bypass.
     if !matches!(
-        name.as_slice(),
+        name,
         b"AUTH" | b"ACL" | b"HELLO" | b"QUIT" | b"RESET" | b"CLIENT"
     ) {
         let user = match state.user.clone() {
@@ -87,7 +88,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
                 None => std::sync::Arc::new(crate::acl::AclUser::default_open()),
             },
         };
-        if !user.may_run(&name) {
+        if !user.may_run(name) {
             let who = match state.user.as_ref() {
                 Some(u) => u.name.clone(),
                 None => "default".to_string(),
@@ -103,32 +104,13 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
     }
 
     // Unknown commands poison an open MULTI.
-    let Some(def) = lookup(&name) else {
-        let mut args_tail = String::new();
-        for a in args.iter().skip(1) {
-            if args_tail.len() > 128 {
-                break; // Redis truncates long argument lists the same way
-            }
-            if let Frame::Bulk(b) = a {
-                args_tail.push('\'');
-                args_tail.push_str(&String::from_utf8_lossy(b));
-                args_tail.push_str("' ");
-            }
-        }
-        let err = Frame::Error(format!(
-            "ERR unknown command '{}', with args beginning with: {}",
-            String::from_utf8_lossy(&cmd),
-            args_tail
-        ));
-        if state.in_multi() {
-            state.txn_dirty = true;
-        }
-        return (vec![err], vec![]);
+    let Some(def) = lookup(name) else {
+        return unknown_command(&cmd, &args, state);
     };
     if args.len() - 1 < def.min || def.max.is_some_and(|m| args.len() - 1 > m) {
         let err = Frame::Error(format!(
             "ERR wrong number of arguments for '{}' command",
-            String::from_utf8_lossy(&name).to_lowercase()
+            String::from_utf8_lossy(name).to_lowercase()
         ));
         if state.in_multi() {
             state.txn_dirty = true;
@@ -139,7 +121,7 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
     // Queue everything else while MULTI is active.
     if let Some(cl) = app.cluster.as_ref() {
         // Slot gate runs before queueing (MOVED/CROSSSLOT at queue time).
-        if let Some(err) = crate::cluster::gate(cl, &name, &args[1..]) {
+        if let Some(err) = crate::cluster::gate(cl, name, &args[1..]) {
             if state.in_multi() {
                 state.txn_dirty = true;
             }
@@ -152,64 +134,36 @@ pub fn execute(app: &Arc<App>, state: &mut ConnState, frame: Frame) -> (Vec<Fram
     }
 
     // Scripts take the exclusive guard; EXEC already holds it.
-    if matches!(name.as_slice(), b"EVAL" | b"EVALSHA" | b"EVALWASM") {
+    if matches!(name, b"EVAL" | b"EVALSHA" | b"EVALWASM") {
         let _guard = app.atomic_lock.write();
-        dispatch_frame(app, state, args)
+        dispatch_frame(app, state, name, def, args)
     } else {
         let _guard = app.atomic_lock.read();
-        dispatch_frame(app, state, args)
+        dispatch_frame(app, state, name, def, args)
     }
 }
 
 /// Run one validated command; callers hold the appropriate guard.
-pub(crate) fn dispatch_frame(
+fn dispatch_frame(
     app: &Arc<App>,
     state: &mut ConnState,
+    name: &[u8],
+    def: &'static CommandDef,
     args: Vec<Frame>,
 ) -> (Vec<Frame>, Vec<Bytes>) {
-    let Some((upper, rest)) = split_args(&args) else {
-        return (vec![Frame::Error("ERR bad command format".into())], vec![]);
-    };
-    let Some(def) = lookup(&upper) else {
-        // Same text as the outer gate (reached via redis.call).
-        let original = match &args[0] {
-            Frame::Bulk(b) => b.clone(),
-            _ => Bytes::new(),
-        };
-        let mut args_tail = String::new();
-        for a in args.iter().skip(1) {
-            if args_tail.len() > 128 {
-                break;
-            }
-            if let Frame::Bulk(b) = a {
-                args_tail.push('\'');
-                args_tail.push_str(&String::from_utf8_lossy(b));
-                args_tail.push_str("' ");
-            }
-        }
-        return (
-            vec![Frame::Error(format!(
-                "ERR unknown command '{}', with args beginning with: {}",
-                String::from_utf8_lossy(&original),
-                args_tail
-            ))],
-            vec![],
-        );
-    };
+    let rest = &args[1..];
     if rest.len() < def.min || def.max.is_some_and(|m| rest.len() > m) {
         return (
             vec![Frame::Error(format!(
                 "ERR wrong number of arguments for '{}' command",
-                String::from_utf8_lossy(&upper).to_lowercase()
+                String::from_utf8_lossy(name).to_lowercase()
             ))],
             vec![],
         );
     }
     // Evict before mutating; victims are journaled as DEL.
     let mut evict_logs = Vec::new();
-    if daikon_persistence::is_mutating(&upper)
-        && !matches!(upper.as_slice(), b"DEL" | b"FLUSHDB" | b"FLUSHALL")
-    {
+    if daikon_persistence::is_mutating(name) && !matches!(name, b"DEL" | b"FLUSHDB" | b"FLUSHALL") {
         use std::sync::atomic::Ordering::Relaxed;
         let max = app.maxmemory.load(Relaxed);
         if max > 0 {
@@ -225,13 +179,15 @@ pub(crate) fn dispatch_frame(
                     }
                     match app.db.evict_one(policy, samples) {
                         Some(k) => {
-                            let frame = Frame::Array(vec![
-                                Frame::Bulk(Bytes::from_static(b"DEL")),
-                                Frame::Bulk(k),
-                            ]);
-                            let mut out = bytes::BytesMut::new();
-                            daikon_protocol::encode(&frame, &mut out);
-                            evict_logs.push(out.freeze());
+                            if app.cfg.appendonly {
+                                let frame = Frame::Array(vec![
+                                    Frame::Bulk(Bytes::from_static(b"DEL")),
+                                    Frame::Bulk(k),
+                                ]);
+                                let mut out = bytes::BytesMut::new();
+                                daikon_protocol::encode(&frame, &mut out);
+                                evict_logs.push(out.freeze());
+                            }
                         }
                         None => {
                             return (
@@ -268,15 +224,14 @@ pub(crate) fn dispatch_frame(
             .push(micros, crate::app::now_unix(), &args, &peer, &cname);
     }
     if let Some(c) = state.client.as_ref() {
-        if let Frame::Bulk(cmd) = &args[0] {
-            *c.last_cmd.lock() = String::from_utf8_lossy(cmd).to_lowercase();
-        }
+        c.last_cmd_id
+            .store(def.id, std::sync::atomic::Ordering::Relaxed);
         c.idle_since
             .store(crate::app::now_unix(), std::sync::atomic::Ordering::Relaxed);
     }
     logs.extend(evict_logs);
-    // Journal: handler chunks (script effects) plus translate().
-    if let Some(r) = replies.first()
+    if app.cfg.appendonly
+        && let Some(r) = replies.first()
         && let Some(b) = daikon_persistence::translate(&args, r)
     {
         logs.push(b);
@@ -284,24 +239,80 @@ pub(crate) fn dispatch_frame(
     (replies, logs)
 }
 
-/// Split a command frame into (UPPERCASED name, rest).
-fn split_args(args: &[Frame]) -> Option<(Vec<u8>, &[Frame])> {
-    let Frame::Bulk(cmd) = args.first()? else {
-        return None;
+/// Dispatch for internal callers (EXEC drain, scripts): resolves the name.
+pub(crate) fn dispatch_owned(
+    app: &Arc<App>,
+    state: &mut ConnState,
+    args: Vec<Frame>,
+) -> (Vec<Frame>, Vec<Bytes>) {
+    let Some(Frame::Bulk(cmd)) = args.first() else {
+        return (vec![Frame::Error("ERR bad command format".into())], vec![]);
     };
-    Some((cmd.to_ascii_uppercase(), &args[1..]))
+    let cmd = cmd.clone();
+    let (name_buf, name_len) = match upper_name(&cmd) {
+        Some(v) => v,
+        None => return unknown_command(&cmd, &args, state),
+    };
+    let name = &name_buf[..name_len];
+    match lookup(name) {
+        Some(def) => dispatch_frame(app, state, name, def, args),
+        None => unknown_command(&cmd, &args, state),
+    }
 }
 
-/// Command table lookup by UPPERCASED name.
 fn lookup(upper: &[u8]) -> Option<&'static CommandDef> {
-    std::str::from_utf8(upper)
+    COMMANDS
+        .binary_search_by(|(n, _)| n.as_bytes().cmp(upper))
         .ok()
-        .and_then(|s| COMMANDS.get(s))
+        .map(|i| &COMMANDS[i].1)
+}
+
+/// Uppercased command name in a stack buffer; longer names are unknown.
+fn upper_name(cmd: &[u8]) -> Option<([u8; 24], usize)> {
+    let mut buf = [0u8; 24];
+    if cmd.len() > buf.len() {
+        return None;
+    }
+    for (i, b) in cmd.iter().enumerate() {
+        buf[i] = b.to_ascii_uppercase();
+    }
+    Some((buf, cmd.len()))
+}
+
+/// Registered command name by id (CLIENT LIST).
+pub(crate) fn cmd_name(id: u16) -> &'static str {
+    COMMANDS.get(id as usize).map_or("", |(n, _)| n)
+}
+
+fn unknown_command(cmd: &[u8], args: &[Frame], state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
+    let mut args_tail = String::new();
+    for a in args.iter().skip(1) {
+        if args_tail.len() > 128 {
+            break;
+        }
+        if let Frame::Bulk(b) = a {
+            args_tail.push('\'');
+            args_tail.push_str(&String::from_utf8_lossy(b));
+            args_tail.push_str("' ");
+        }
+    }
+    if state.in_multi() {
+        state.txn_dirty = true;
+    }
+    (
+        vec![Frame::Error(format!(
+            "ERR unknown command '{}', with args beginning with: {}",
+            String::from_utf8_lossy(cmd),
+            args_tail
+        ))],
+        vec![],
+    )
 }
 
 type Handler = fn(&Arc<App>, &mut ConnState, &[Frame]) -> (Vec<Frame>, Vec<Bytes>);
 
 struct CommandDef {
+    id: u16,
     min: usize,
     max: Option<usize>,
     run: Handler,
@@ -348,12 +359,20 @@ macro_rules! h {
     };
 }
 
-/// Command names and arity; MULTI queue-time rejection makes EXECABORT exact.
-static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, CommandDef>> =
+/// Sorted by name: allocation-free binary search on the hot path.
+static COMMANDS: std::sync::LazyLock<Vec<(&'static str, CommandDef)>> =
     std::sync::LazyLock::new(|| {
-        let mut m = std::collections::HashMap::new();
+        let mut m: Vec<(&'static str, CommandDef)> = Vec::new();
         let mut def = |name: &'static str, min: usize, max: Option<usize>, run: Handler| {
-            m.insert(name, CommandDef { min, max, run });
+            m.push((
+                name,
+                CommandDef {
+                    id: 0,
+                    min,
+                    max,
+                    run,
+                },
+            ));
         };
         def(
             "PING",
@@ -548,6 +567,10 @@ static COMMANDS: std::sync::LazyLock<std::collections::HashMap<&'static str, Com
         def("COMMAND", 0, None, stub);
         def("MODULE", 1, None, h!(module_cmd));
         def("MEMORY", 1, None, h!(memory_cmd));
+        m.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        for (i, (_, d)) in m.iter_mut().enumerate() {
+            d.id = i as u16;
+        }
         m
     });
 
@@ -654,7 +677,7 @@ fn exec_txn(app: &Arc<App>, state: &mut ConnState) -> (Vec<Frame>, Vec<Bytes>) {
     let mut replies = Vec::with_capacity(queue.len());
     let mut logs = Vec::new();
     for args in queue {
-        let (mut r, mut l) = dispatch_frame(app, state, args);
+        let (mut r, mut l) = dispatch_owned(app, state, args);
         replies.append(&mut r);
         logs.append(&mut l);
     }

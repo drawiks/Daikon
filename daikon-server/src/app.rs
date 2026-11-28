@@ -59,7 +59,7 @@ pub struct ClientInfo {
     pub id: u64,
     pub addr: String,
     pub name: parking_lot::Mutex<String>,
-    pub last_cmd: parking_lot::Mutex<String>,
+    pub last_cmd_id: std::sync::atomic::AtomicU16,
     pub idle_since: AtomicU64,
     pub connected_at: u64,
     pub subs: AtomicU64,
@@ -75,7 +75,7 @@ impl ClientInfo {
             id,
             addr,
             name: parking_lot::Mutex::new(String::new()),
-            last_cmd: parking_lot::Mutex::new(String::new()),
+            last_cmd_id: std::sync::atomic::AtomicU16::new(u16::MAX),
             idle_since: AtomicU64::new(now),
             connected_at: now,
             subs: AtomicU64::new(0),
@@ -85,7 +85,12 @@ impl ClientInfo {
     }
 
     pub fn last_cmd(&self) -> String {
-        self.last_cmd.lock().clone()
+        let id = self.last_cmd_id.load(std::sync::atomic::Ordering::Relaxed);
+        if id == u16::MAX {
+            String::new()
+        } else {
+            crate::commands::cmd_name(id).to_lowercase()
+        }
     }
 }
 

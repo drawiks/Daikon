@@ -132,7 +132,7 @@ fn call_redis(
         frames.push(lua_arg_to_frame(a)?);
     }
     // No locking here: the EVAL caller holds the global write guard.
-    let (mut replies, mut ls) = crate::commands::dispatch_frame(app, dummy, frames);
+    let (mut replies, mut ls) = crate::commands::dispatch_owned(app, dummy, frames);
     logs.lock().unwrap().append(&mut ls);
     let reply = replies.pop().unwrap_or(Frame::Null);
     match reply {

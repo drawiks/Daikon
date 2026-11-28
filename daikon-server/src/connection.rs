@@ -89,10 +89,11 @@ where
                     {
                         match crate::blocking::run(app, state, &mut rd, parser, &frame).await? {
                             crate::blocking::BlockOut::Done(replies, logs) => {
+                                // One handle clone per batch; no guard across awaits.
+                                let aof = app.aof.lock().unwrap().clone();
                                 for log in logs {
                                     app.dirty.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let aof = app.aof.lock().unwrap().clone();
-                                    if let Some(aof) = aof {
+                                    if let Some(aof) = &aof {
                                         if aof.policy() == daikon_persistence::FsyncPolicy::Always {
                                             if let Err(e) = aof.append_sync(log).await {
                                                 tracing::error!(%e, "AOF append_sync failed");
@@ -116,11 +117,10 @@ where
                     }
                     let (replies, logs) = crate::dispatch::execute(app, state, frame);
                     // Mutations bump dirty and feed the journal.
+                    let aof = app.aof.lock().unwrap().clone();
                     for log in logs {
                         app.dirty.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        // Clone the handle so no mutex guard crosses the await.
-                        let aof = app.aof.lock().unwrap().clone();
-                        if let Some(aof) = aof {
+                        if let Some(aof) = &aof {
                             if aof.policy() == daikon_persistence::FsyncPolicy::Always {
                                 if let Err(e) = aof.append_sync(log).await {
                                     tracing::error!(%e, "AOF append_sync failed");
