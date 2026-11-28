@@ -33,6 +33,7 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 wasmi.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = "3"
 libc = "0.2"
 rcgen = "0.13"

@@ -16,6 +16,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${TMPDIR:-/tmp}/daikon-memcmp.$$"
 VK_PORT="${VK_PORT:-16600}"
 DK_PORT="${DK_PORT:-16601}"
+# CI can shrink the datasets via env (defaults: full-size local runs).
+N_STRINGS="${N_STRINGS:-1000000}"
+N_STRINGS100="${N_STRINGS100:-1000000}"
+N_CONTAINERS="${N_CONTAINERS:-100000}"
+MEMCMP_SUMMARY="${MEMCMP_SUMMARY:-}"
 mkdir -p "$WORK"
 cleanup() {
   [[ -n "${VK_PID:-}" ]] && kill "$VK_PID" 2>/dev/null
@@ -51,8 +56,8 @@ start_daikon() {
 # $1 = scenario, $2 = server port
 load() {
   case "$1" in
-    strings)    valkey-benchmark -p "$2" -n 1000000 -r 1000000 -t set -c 50 -q >/dev/null 2>&1 ;;
-    strings100) valkey-benchmark -p "$2" -n 1000000 -r 1000000 -t set -d 100 -c 50 -q >/dev/null 2>&1 ;;
+    strings)    valkey-benchmark -p "$2" -n "$N_STRINGS" -r "$N_STRINGS" -t set -c 50 -q >/dev/null 2>&1 ;;
+    strings100) valkey-benchmark -p "$2" -n "$N_STRINGS100" -r "$N_STRINGS100" -t set -d 100 -c 50 -q >/dev/null 2>&1 ;;
     hashes)     valkey-cli -p "$2" --pipe < "$WORK/hashes.cmds" >/dev/null 2>&1 ;;
     lists)      valkey-cli -p "$2" --pipe < "$WORK/lists.cmds" >/dev/null 2>&1 ;;
     sets)       valkey-cli -p "$2" --pipe < "$WORK/sets.cmds" >/dev/null 2>&1 ;;
@@ -61,8 +66,9 @@ load() {
 
 # Generate the container command files once (RESP arrays, one per line).
 gen_cmds() {
-  local f="$1" cmd="$2" n="$3" fields="$4"
+  local f="$1" cmd="$2" fields="$3"
   : > "$f"
+  local n="$N_CONTAINERS"
   for ((i = 0; i < n; i++)); do
     if [[ "$cmd" == HSET ]]; then
       printf '*%d\r\n' $((3 + fields * 2)) >> "$f"
@@ -89,9 +95,9 @@ gen_cmds() {
 run_scenario() {
   local sc="$1"
   case "$sc" in
-    hashes) gen_cmds "$WORK/hashes.cmds" HSET 100000 10 ;;
-    lists)  gen_cmds "$WORK/lists.cmds" RPUSH 100000 10 ;;
-    sets)   gen_cmds "$WORK/sets.cmds" SADD 100000 10 ;;
+    hashes) gen_cmds "$WORK/hashes.cmds" HSET 10 ;;
+    lists)  gen_cmds "$WORK/lists.cmds" RPUSH 10 ;;
+    sets)   gen_cmds "$WORK/sets.cmds" SADD 10 ;;
   esac
 
   start_valkey; local vk_base; vk_base=$(rss_kb "$VK_PID")
@@ -106,8 +112,8 @@ run_scenario() {
   load "$sc" "$DK_PORT"
   local dk_after; dk_after=$(rss_kb "$DK_PID")
   local dk_model dk_keys
-  dk_model=$(printf 'INFO memory\r\n' | timeout 10 nc 127.0.0.1 "$DK_PORT" | awk -F: '/^used_bytes:/{print $2}' | tr -d '\r')
-  dk_keys=$(printf 'DBSIZE\r\n' | timeout 10 nc 127.0.0.1 "$DK_PORT" | head -1 | tr -d ':\r')
+  dk_model=$(valkey-cli -p "$DK_PORT" info memory | awk -F: '/^used_bytes:/{print $2}' | tr -d '\r')
+  dk_keys=$(valkey-cli -p "$DK_PORT" dbsize | tr -d '()integer: ')
   kill "$DK_PID" 2>/dev/null; wait "$DK_PID" 2>/dev/null; DK_PID=""
 
   # Bytes per key from the RSS delta (process baseline excluded).

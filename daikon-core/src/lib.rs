@@ -20,10 +20,13 @@ pub enum Value {
     Stream(Stream),
     // Appended last: bincode variant indices 0-6 stay stable for old RDBs.
     Vector(Vector),
-    // Appended last: indices 0-7 stay stable.
-    Json(serde_json::Value),
     // Appended last: indices 0-8 stay stable.
     Series(Series),
+    // Json was never shippable as a bare serde_json::Value: bincode
+    // serializes it but cannot load it back (deserialize_any is
+    // unsupported), so one JSON key would poison the whole snapshot.
+    // The wrapper stores canonical JSON bytes; no released snapshots exist.
+    Json(JsonValue),
 }
 
 /// Sorted set: member -> score for O(1) score lookup plus an ordered index
@@ -132,6 +135,31 @@ const HNSW_EF: usize = 256;
 enum JsonSeg {
     Field(String),
     Index(usize),
+}
+
+/// JSON document wrapper (Phase 6b).
+///
+/// Custom serde impls: bincode cannot `deserialize_any`, so a bare
+/// serde_json::Value would serialize but never load back — one JSON key
+/// would poison the whole RDB snapshot. We store canonical JSON bytes
+/// instead (proptest: value_bincode_roundtrip).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonValue(pub serde_json::Value);
+
+impl serde::Serialize for JsonValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw = serde_json::to_vec(&self.0).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_bytes(&raw)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for JsonValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw: Vec<u8> = serde::Deserialize::deserialize(d)?;
+        Ok(JsonValue(
+            serde_json::from_slice(&raw).map_err(serde::de::Error::custom)?,
+        ))
+    }
 }
 
 /// Time series (Phase 6c): timestamp-ms -> sample. Duplicate timestamps
@@ -698,7 +726,11 @@ impl Db {
                     .map(|(m, e)| m.len() as u64 + e.len() as u64 * 4 + 32)
                     .sum::<u64>()
             }
-            Value::Json(v) => 64 + serde_json::to_vec(v).map(|b| b.len() as u64).unwrap_or(0),
+            Value::Json(v) => {
+                64 + serde_json::to_vec(&v.0)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0)
+            }
             Value::Series(s) => {
                 64 + s.points.len() as u64 * 32
                     + s.labels
@@ -2767,6 +2799,11 @@ impl Db {
         Some(segs)
     }
 
+    /// Estimated bytes of a JSON document (shared by json_set/json_del).
+    fn estimate_json(doc: &serde_json::Value) -> u64 {
+        64 + serde_json::to_vec(doc).map(|b| b.len() as u64).unwrap_or(0)
+    }
+
     /// Navigate to a value. Empty segs = root itself.
     fn json_navigate<'a>(
         doc: &'a serde_json::Value,
@@ -2819,14 +2856,14 @@ impl Db {
                         return Err(DbError::OutOfRange);
                     };
                     *slot = val;
-                    let est = Self::estimate_value(&Value::Json(doc.clone()));
-                    v.insert(Entry::new(Value::Json(doc), None));
+                    let est = Self::estimate_json(&doc);
+                    v.insert(Entry::new(Value::Json(JsonValue(doc)), None));
                     self.used_bytes
                         .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
                     return Ok(());
                 }
-                let est = Self::estimate_value(&Value::Json(val.clone()));
-                v.insert(Entry::new(Value::Json(val), None));
+                let est = Self::estimate_json(&val);
+                v.insert(Entry::new(Value::Json(JsonValue(val)), None));
                 self.used_bytes
                     .fetch_add(key.len() as u64 + est + Self::ENTRY_OVERHEAD, Relaxed);
                 Ok(())
@@ -2834,15 +2871,16 @@ impl Db {
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Json(doc) => {
                     use std::sync::atomic::Ordering::Relaxed;
+                    let doc = &mut doc.0;
                     if segs.is_empty() {
-                        let old = Self::estimate_value(&Value::Json(doc.clone()));
+                        let old = Self::estimate_json(doc);
                         *doc = val;
-                        let new = Self::estimate_value(&Value::Json(doc.clone()));
+                        let new = Self::estimate_json(doc);
                         self.used_bytes.fetch_add(new, Relaxed);
                         self.used_bytes.fetch_sub(old.min(self.used()), Relaxed);
                         return Ok(());
                     }
-                    let old = Self::estimate_value(&Value::Json(doc.clone()));
+                    let old = Self::estimate_json(doc);
                     // Split leaf off: navigate to parent, then assign.
                     let (parent_segs, leaf) = segs.split_at(segs.len() - 1);
                     let Some(parent) = Self::json_navigate_mut(doc, parent_segs) else {
@@ -2860,7 +2898,7 @@ impl Db {
                         }
                         _ => return Err(DbError::OutOfRange),
                     }
-                    let new = Self::estimate_value(&Value::Json(doc.clone()));
+                    let new = Self::estimate_json(doc);
                     self.used_bytes.fetch_add(new, Relaxed);
                     self.used_bytes.fetch_sub(old.min(self.used()), Relaxed);
                     Ok(())
@@ -2880,7 +2918,7 @@ impl Db {
         match self.map.get(&key) {
             None => Ok(None),
             Some(e) => match &e.value {
-                Value::Json(doc) => Ok(Self::json_navigate(doc, &segs).cloned()),
+                Value::Json(doc) => Ok(Self::json_navigate(&doc.0, &segs).cloned()),
                 _ => Err(DbError::WrongType),
             },
         }
@@ -2913,7 +2951,8 @@ impl Db {
             dashmap::mapref::entry::Entry::Occupied(mut o) => match &mut o.get_mut().value {
                 Value::Json(doc) => {
                     use std::sync::atomic::Ordering::Relaxed;
-                    let old = Self::estimate_value(&Value::Json(doc.clone()));
+                    let doc = &mut doc.0;
+                    let old = Self::estimate_json(doc);
                     let (parent_segs, leaf) = segs.split_at(segs.len() - 1);
                     let removed = match Self::json_navigate_mut(doc, parent_segs) {
                         Some(serde_json::Value::Object(m)) => match leaf.first() {
@@ -2932,7 +2971,7 @@ impl Db {
                     if !removed {
                         return Ok(0);
                     }
-                    let new = Self::estimate_value(&Value::Json(doc.clone()));
+                    let new = Self::estimate_json(doc);
                     self.used_bytes.fetch_add(new, Relaxed);
                     self.used_bytes.fetch_sub(old.min(self.used()), Relaxed);
                     Ok(1)
@@ -4007,7 +4046,7 @@ mod tests {
             Value::ZSet(ZSet::default()),
             Value::Stream(Stream::default()),
             Value::Vector(Vector::default()),
-            Value::Json(serde_json::Value::Null),
+            Value::Json(JsonValue(serde_json::Value::Null)),
             Value::Series(Series::default()),
         ];
         for (i, v) in containers.into_iter().enumerate() {
@@ -4226,7 +4265,10 @@ mod tests {
             Ok(Bytes::from_static(b"2"))
         );
         db.hset(b("h"), vec![(b("s"), b("abc"))]).unwrap();
-        assert!(matches!(db.hincrby(b"h", b"s", 1), Err(DbError::HashNotInt)));
+        assert!(matches!(
+            db.hincrby(b"h", b"s", 1),
+            Err(DbError::HashNotInt)
+        ));
     }
 
     #[test]

@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 84d3e7ebf6506f430b0e10705fbc0cd148b70c23c9e6cb18dd12853c384a2710 # shrinks to v = Json(Null)
+cc 8d89e165ee4000a707a06ce6c344dc74ae10f709344afc23ee0825309f2a9e6b # shrinks to v = Int(0)
+cc 9c2a157b265aa9cefdb5c614c44db0afadcc4cfb05b584e7fe7d7a3b091444c2 # shrinks to v = Json(JsonValue(Array [Number(-4.766145271126334e+291)]))
+cc c2f6d49c81347184990fd4216c5148699ff01580c3c35ed8185a1674c354b508 # shrinks to v = Hash({})

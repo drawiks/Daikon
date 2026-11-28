@@ -17,5 +17,6 @@ thiserror.workspace = true
 instant-distance.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemallocator.workspace = true

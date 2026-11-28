@@ -3433,3 +3433,83 @@ async fn module_list_and_honest_load_error() {
         "ERR: ERR unknown subcommand. Try MODULE HELP."
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_key_survives_rdb_restart() {
+    // Regression (caught by proptest value_bincode_roundtrip): a bare
+    // serde_json::Value inside Value serialized but never loaded back —
+    // one JSON key made the whole snapshot unreadable.
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let mkcfg = || daikon_server::config::Config {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        log_level: "error".into(),
+        dir: dir_path.clone(),
+        dbfilename: "dump.rdb".into(),
+        save: String::new(),
+        appendonly: false,
+        appendfilename: "appendonly.aof".into(),
+        appendfsync: "everysec".into(),
+        auto_aof_rewrite_min_size: u64::MAX,
+        auto_aof_rewrite_percentage: 100,
+        maxmemory: "0".into(),
+        maxmemory_policy: "noeviction".into(),
+        maxmemory_samples: 5,
+        slowlog_log_slower_than: 10000,
+        slowlog_max_len: 128,
+        lfu_log_factor: 10,
+        lfu_decay_time: 1,
+        tls_port: 0,
+        tls_cert_file: String::new(),
+        tls_key_file: String::new(),
+        aclfile: String::new(),
+        requirepass: String::new(),
+        protected_mode: true,
+        cluster_enabled: false,
+        cluster_node_id: String::new(),
+        cluster_announce_ip: String::new(),
+        cluster_slots: "0-16383".into(),
+        cluster_peers: String::new(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port: u16 = listener.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn = connect_to(port).await;
+    assert_eq!(
+        s(&exec(
+            &mut conn,
+            &["JSON.SET", "j", "$", r#"{"a":[1,2.5,true,null]}"#]
+        )
+        .await),
+        "OK"
+    );
+    assert_eq!(s(&exec(&mut conn, &["SET", "plain", "v"]).await), "OK");
+    assert_eq!(s(&exec(&mut conn, &["SAVE"]).await), "OK");
+    drop(conn);
+
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port2: u16 = listener2.local_addr().unwrap().port();
+    tokio::spawn(daikon_server::app::serve_on(
+        listener2,
+        daikon_server::app::build_app(mkcfg()),
+    ));
+    let mut conn2 = connect_to(port2).await;
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["JSON.GET", "j", "$.a[1]"]).await),
+        Some(b"2.5".to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["JSON.GET", "j"]).await),
+        Some(br#"{"a":[1,2.5,true,null]}"#.to_vec())
+    );
+    assert_eq!(
+        bulk(&exec(&mut conn2, &["GET", "plain"]).await),
+        Some(b"v".to_vec())
+    );
+}
