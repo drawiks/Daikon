@@ -71,20 +71,20 @@ gen_cmds() {
   local n="$N_CONTAINERS"
   for ((i = 0; i < n; i++)); do
     if [[ "$cmd" == HSET ]]; then
-      printf '*%d\r\n' $((3 + fields * 2)) >> "$f"
-      printf '$4\r\nHSET\r\n$%d\r\nh:%06d\r\n' "${#i}" "$i" >> "$f"
+      printf '*%d\r\n' $((2 + fields * 2)) >> "$f"
+      printf '$4\r\nHSET\r\n$8\r\nh:%06d\r\n' "$i" >> "$f"
       for ((fld = 0; fld < fields; fld++)); do
-        printf '$4\r\nf%02d\r\n$3\r\nval\r\n' "$fld" >> "$f"
+        printf '$3\r\nf%02d\r\n$3\r\nval\r\n' "$fld" >> "$f"
       done
     elif [[ "$cmd" == RPUSH ]]; then
       printf '*%d\r\n' $((2 + fields)) >> "$f"
-      printf '$5\r\nRPUSH\r\n$%d\r\nl:%06d\r\n' "${#i}" "$i" >> "$f"
+      printf '$5\r\nRPUSH\r\n$8\r\nl:%06d\r\n' "$i" >> "$f"
       for ((fld = 0; fld < fields; fld++)); do
         printf '$3\r\nval\r\n' >> "$f"
       done
     else
       printf '*%d\r\n' $((2 + fields)) >> "$f"
-      printf '$4\r\nSADD\r\n$%d\r\ns:%06d\r\n' "${#i}" "$i" >> "$f"
+      printf '$4\r\nSADD\r\n$8\r\ns:%06d\r\n' "$i" >> "$f"
       for ((fld = 0; fld < fields; fld++)); do
         printf '$3\r\nval\r\n' >> "$f"
       done

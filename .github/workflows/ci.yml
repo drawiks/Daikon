@@ -294,11 +294,15 @@ jobs:
       - name: Smoke test container
         run: |
           # The runner image has no nc: use bash /dev/tcp.
-          docker run -d --rm --name daikon-smoke -p 6379:6379 daikon:${{ github.sha }}
+          # Protected mode (correctly) denies non-loopback peers, and the
+          # host->container connection arrives from the docker bridge - so a
+          # password is the realistic production setup here.
+          docker run -d --rm --name daikon-smoke -p 6379:6379 \
+            daikon:${{ github.sha }} --requirepass smoke
           ok=0
           for _ in $(seq 1 40); do
             reply=$(timeout 5 bash -c \
-              'exec 3<>/dev/tcp/127.0.0.1/6379; printf "PING\r\n" >&3; head -c 7 <&3' \
+              'exec 3<>/dev/tcp/127.0.0.1/6379; printf "AUTH smoke\r\nPING\r\n" >&3; head -c 20 <&3' \
               2>/dev/null || true)
             if [[ "$reply" == *PONG* ]]; then ok=1; break; fi
             sleep 0.5
