@@ -101,10 +101,21 @@ jobs:
         with:
           key: build
       - run: cargo build --release --bin daikon-server
+      - uses: actions/cache@v4
+        with:
+          path: ~/.valkey
+          key: valkey-${{ env.VALKEY_VERSION }}
+      - name: Build Valkey (reference server)
+        run: bash scripts/setup-valkey.sh
       - uses: actions/upload-artifact@v4
         with:
           name: daikon-server
           path: target/release/daikon-server
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: valkey-bin
+          path: ~/.valkey/bin/
           retention-days: 14
 
   bench:
@@ -118,12 +129,11 @@ jobs:
           name: daikon-server
           path: bin
       - run: chmod +x bin/daikon-server
-      - uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: ~/.valkey
-          key: valkey-${{ env.VALKEY_VERSION }}
-      - run: bash scripts/setup-valkey.sh
-      - run: echo "$HOME/.valkey/bin" >> "$GITHUB_PATH"
+          name: valkey-bin
+          path: bin/valkey
+      - run: chmod +x bin/valkey/* && echo "$PWD/bin/valkey" >> "$GITHUB_PATH"
       - name: Benchmark (no pipeline)
         env:
           BENCH_N: 200000
@@ -153,12 +163,11 @@ jobs:
           name: daikon-server
           path: bin
       - run: chmod +x bin/daikon-server
-      - uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: ~/.valkey
-          key: valkey-${{ env.VALKEY_VERSION }}
-      - run: bash scripts/setup-valkey.sh
-      - run: echo "$HOME/.valkey/bin" >> "$GITHUB_PATH"
+          name: valkey-bin
+          path: bin/valkey
+      - run: chmod +x bin/valkey/* && echo "$PWD/bin/valkey" >> "$GITHUB_PATH"
       - name: Memory comparison (RSS per key vs Valkey)
         env:
           DAIKON_BIN: bin/daikon-server
@@ -182,12 +191,11 @@ jobs:
           name: daikon-server
           path: bin
       - run: chmod +x bin/daikon-server
-      - uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: ~/.valkey
-          key: valkey-${{ env.VALKEY_VERSION }}
-      - run: bash scripts/setup-valkey.sh
-      - run: echo "$HOME/.valkey/bin" >> "$GITHUB_PATH"
+          name: valkey-bin
+          path: bin/valkey
+      - run: chmod +x bin/valkey/* && echo "$PWD/bin/valkey" >> "$GITHUB_PATH"
       - name: Differential corpus vs Valkey
         run: |
           set -u

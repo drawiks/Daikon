@@ -43,7 +43,7 @@ start_valkey() {
 }
 
 start_daikon() {
-  "${DAIKON_BIN:-$ROOT/target/release/daikon-server}" --port "$DK_PORT" --dir "$WORK" \
+  "$DBIN" --port "$DK_PORT" --dir "$WORK" \
     --save "" --log-level error &
   DK_PID=$!
   for _ in $(seq 1 50); do
@@ -137,8 +137,10 @@ scenarios=("strings" "strings100" "hashes" "lists" "sets")
 if ! command -v valkey-benchmark >/dev/null; then
   echo "valkey-benchmark not found (install valkey/redis tools)" >&2; exit 1
 fi
-if [[ ! -x "$ROOT/target/release/daikon-server" ]]; then
-  echo "release binary missing: cargo build --release --bin daikon-server" >&2; exit 1
+DBIN="${DAIKON_BIN:-$ROOT/target/release/daikon-server}"
+if [[ ! -x "$DBIN" ]]; then
+  echo "release binary missing: $DBIN (cargo build --release --bin daikon-server)" >&2
+  exit 1
 fi
 
 printf '%-10s %10s %14s %12s %12s %8s\n' \
