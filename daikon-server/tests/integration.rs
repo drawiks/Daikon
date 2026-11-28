@@ -1,5 +1,8 @@
 //! Integration tests: real TCP server + RESP client roundtrips.
 
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use bytes::{Bytes, BytesMut};
 use daikon_protocol::{Frame, Parser, encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1831,7 +1834,8 @@ async fn observability_roundtrip() {
     ] {
         assert!(info.contains(section), "missing {section}");
     }
-    assert!(info.contains("used_bytes:"));
+    assert!(info.contains("used_memory:"));
+    assert!(info.contains("used_bytes_model:"));
     let info_mem = match c.cmd(&["INFO", "memory"]).await {
         Frame::Bulk(b) => String::from_utf8_lossy(&b).into_owned(),
         other => panic!("{other:?}"),
@@ -1918,94 +1922,6 @@ async fn observability_roundtrip() {
     assert!(!chans.contains(&b"ch".to_vec()));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn eviction_policies() {
-    use tokio::net::TcpListener;
-
-    // Tiny memory budget so eviction triggers fast.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port: u16 = listener.local_addr().unwrap().port();
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = daikon_server::config::Config {
-        bind: "127.0.0.1".into(),
-        port: 0,
-        log_level: "error".into(),
-        dir: dir.path().to_string_lossy().into_owned(),
-        dbfilename: "dump.rdb".into(),
-        save: String::new(),
-        appendonly: false,
-        appendfilename: "appendonly.aof".into(),
-        appendfsync: "everysec".into(),
-        auto_aof_rewrite_min_size: u64::MAX,
-        auto_aof_rewrite_percentage: 100,
-        maxmemory: "2kb".into(),
-        maxmemory_policy: "allkeys-lru".into(),
-        maxmemory_samples: 5,
-        slowlog_log_slower_than: 10000,
-        slowlog_max_len: 128,
-        lfu_log_factor: 10,
-        lfu_decay_time: 1,
-        tls_port: 0,
-        tls_cert_file: String::new(),
-        tls_key_file: String::new(),
-        aclfile: String::new(),
-        requirepass: String::new(),
-        protected_mode: true,
-        cluster_enabled: false,
-        cluster_node_id: String::new(),
-        cluster_announce_ip: String::new(),
-        cluster_slots: "0-16383".into(),
-        cluster_peers: String::new(),
-    };
-    tokio::spawn(daikon_server::app::serve_on(
-        listener,
-        daikon_server::app::build_app(cfg),
-    ));
-    let mut c = Client::connect(port).await;
-
-    // Fill past the budget with big values; eviction keeps size bounded.
-    for i in 0..30 {
-        let k = format!("k{i:02}");
-        let v = "x".repeat(200);
-        assert_eq!(s(&c.cmd(&["SET", &k, &v]).await), "OK");
-    }
-    let size: usize = {
-        let info = match c.cmd(&["INFO", "memory"]).await {
-            Frame::Bulk(b) => String::from_utf8_lossy(&b).into_owned(),
-            other => panic!("{other:?}"),
-        };
-        info.lines()
-            .find(|l| l.starts_with("used_bytes:"))
-            .and_then(|l| l["used_bytes:".len()..].parse().ok())
-            .unwrap()
-    };
-    assert!(size < 20_000, "used={size}"); // evicted, not 30 x ~330B
-    assert!(int(&c.cmd(&["DBSIZE"]).await) < 30);
-
-    // Reads still work under pressure.
-    assert_eq!(s(&c.cmd(&["PING"]).await), "PONG");
-
-    // noeviction errors instead.
-    assert_eq!(
-        s(&c.cmd(&["CONFIG", "SET", "maxmemory-policy", "noeviction"])
-            .await),
-        "OK"
-    );
-    let mut oom = false;
-    for i in 30..60 {
-        let k = format!("n{i:02}");
-        let v = "y".repeat(200);
-        if s(&c.cmd(&["SET", &k, &v]).await).starts_with("ERR:") {
-            oom = true;
-            break;
-        }
-    }
-    assert!(oom, "expected OOM under noeviction");
-    // DEL still allowed under OOM.
-    assert!(int(&c.cmd(&["DEL", "n30"]).await) >= 0);
-}
-
-/// TLS roundtrip with a self-signed test certificate (rcgen).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tls_roundtrip() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

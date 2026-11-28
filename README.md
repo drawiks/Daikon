@@ -84,7 +84,7 @@ CLI flags, or the matching `DAIKON_*` environment variables. `--help` lists all.
 6. ACL supports users, passwords and command allowlists. Key and channel patterns (`~`, `&`) are rejected. `CONFIG GET requirepass` returns `<set>`.
 7. `SELECT` accepts 0-15, but all indexes share one keyspace.
 8. No replication.
-9. `used_bytes` (`INFO memory`) is a model. `MEMORY STATS` reports jemalloc numbers. Small containers use more memory than Redis.
+9. `maxmemory` and `INFO memory used_memory` use jemalloc's allocated bytes. `used_bytes_model` (`INFO`, `MEMORY USAGE`) is an estimate. Small containers use more memory than Redis.
 10. Lua has a script budget and no `redis.error_reply`/`redis.replicate_commands`. `EVALWASM` uses a custom ABI: `env.db_get`, `env.db_set`, exported `run() -> i32`, 1e6 fuel.
 11. Custom types are additive: `TYPE` returns `vector`, `json` or `series`. `V*`, `JSON.*`, `TS.*`, `INDEX`, `EVALWASM`, `BACKUP`, `MEMORY` and `MODULE` do not exist in Redis.
 

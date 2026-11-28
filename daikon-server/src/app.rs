@@ -45,6 +45,11 @@ pub struct App {
     pub inst_ops: AtomicU64,
     ops_snap: AtomicU64,
     ops_snap_time: AtomicU64,
+    /// Cached jemalloc `allocated` bytes (maxmemory enforcement).
+    mem_allocated: AtomicU64,
+    mem_sampled_ms: AtomicU64,
+    /// Process baseline: allocator bytes before any data was stored.
+    mem_base: u64,
     /// Cluster state (None = standalone; CLUSTER replies disabled error).
     pub cluster: Option<crate::cluster::ClusterState>,
 }
@@ -264,6 +269,9 @@ pub fn build_app(cfg: Config) -> Arc<App> {
         inst_ops: AtomicU64::new(0),
         ops_snap: AtomicU64::new(0),
         ops_snap_time: AtomicU64::new(now_unix() * 1000),
+        mem_allocated: AtomicU64::new(0),
+        mem_sampled_ms: AtomicU64::new(0),
+        mem_base: crate::memory::allocated(),
     });
     // Default open user (Redis-compatible when nothing is configured).
     app.users.insert(
@@ -321,6 +329,39 @@ pub fn build_app(cfg: Config) -> Arc<App> {
 impl App {
     pub fn rdb_path(&self) -> std::path::PathBuf {
         self.cfg.rdb_path()
+    }
+
+    /// Allocator bytes, refreshed at most every 10 ms on the hot path.
+    pub fn mem_used(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = daikon_core::now_ms();
+        let last = self.mem_sampled_ms.load(Relaxed);
+        if now.saturating_sub(last) >= 10
+            && self
+                .mem_sampled_ms
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            let v = crate::memory::allocated().saturating_sub(self.mem_base);
+            self.mem_allocated.store(v, Relaxed);
+            v
+        } else {
+            self.mem_allocated.load(Relaxed)
+        }
+    }
+
+    /// Allocator bytes at startup (process baseline).
+    pub fn mem_base(&self) -> u64 {
+        self.mem_base
+    }
+
+    /// Unthrottled allocator read (eviction loop, stats).
+    pub fn mem_used_fresh(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let v = crate::memory::allocated().saturating_sub(self.mem_base);
+        self.mem_allocated.store(v, Relaxed);
+        self.mem_sampled_ms.store(daikon_core::now_ms(), Relaxed);
+        v
     }
 
     /// Trigger a background save. Returns false if one is already running.

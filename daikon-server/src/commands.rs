@@ -216,27 +216,33 @@ pub(crate) fn dispatch_frame(
             let policy =
                 daikon_core::EvictionPolicy::from_discriminant(app.maxmemory_policy.load(Relaxed));
             let samples = app.maxmemory_samples.load(Relaxed).max(1) as usize;
-            while app.db.used() > max {
-                match app.db.evict_one(policy, samples) {
-                    Some(k) => {
-                        let frame = Frame::Array(vec![
-                            Frame::Bulk(Bytes::from_static(b"DEL")),
-                            Frame::Bulk(k),
-                        ]);
-                        let mut out = bytes::BytesMut::new();
-                        daikon_protocol::encode(&frame, &mut out);
-                        evict_logs.push(out.freeze());
+            // Throttled pre-check keeps jemalloc reads off the hot path; the
+            // loop itself always compares fresh values.
+            if app.mem_used() > max {
+                loop {
+                    if app.mem_used_fresh() <= max {
+                        break;
                     }
-                    None => break,
+                    match app.db.evict_one(policy, samples) {
+                        Some(k) => {
+                            let frame = Frame::Array(vec![
+                                Frame::Bulk(Bytes::from_static(b"DEL")),
+                                Frame::Bulk(k),
+                            ]);
+                            let mut out = bytes::BytesMut::new();
+                            daikon_protocol::encode(&frame, &mut out);
+                            evict_logs.push(out.freeze());
+                        }
+                        None => {
+                            return (
+                                vec![Frame::Error(
+                                    "OOM command not allowed when used memory > 'maxmemory'".into(),
+                                )],
+                                vec![],
+                            );
+                        }
+                    }
                 }
-            }
-            if app.db.used() > max {
-                return (
-                    vec![Frame::Error(
-                        "OOM command not allowed when used memory > 'maxmemory'".into(),
-                    )],
-                    vec![],
-                );
             }
         }
     }
@@ -2836,7 +2842,8 @@ fn info(app: &Arc<App>, args: &[Frame]) -> Frame {
     }
     if want("memory") {
         out.push_str(&format!(
-            "# Memory\r\nused_bytes:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\n",
+            "# Memory\r\nused_memory:{}\r\nused_bytes_model:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\n",
+            app.mem_used_fresh(),
             app.db.used(),
             app.maxmemory.load(std::sync::atomic::Ordering::Relaxed),
             daikon_core::EvictionPolicy::from_discriminant(
@@ -4365,7 +4372,7 @@ fn memory_cmd(app: &Arc<App>, args: &[Frame]) -> Frame {
     };
     match sub.to_ascii_uppercase().as_slice() {
         b"STATS" => {
-            let snap = crate::memory::snapshot(app.db.used(), app.db.dbsize());
+            let snap = crate::memory::snapshot(app.db.used(), app.db.dbsize(), app.mem_base());
             Frame::Bulk(Bytes::from(crate::memory::stats_text(&snap).into_bytes()))
         }
         b"USAGE" => {
