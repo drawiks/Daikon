@@ -74,7 +74,10 @@ pub struct Vector {
     pub dim: usize,
     pub items: HashMap<Bytes, Vec<f32>>,
     #[serde(skip)]
-    hnsw: Option<instant_distance::HnswMap<NormVec, Bytes>>,
+    // Boxed: the map struct is ~90 bytes and Value is stored inline in every
+    // Entry — an inline index would double the per-key cost of the whole
+    // database (measured: Value 160 -> 80 bytes with the box).
+    hnsw: Option<Box<instant_distance::HnswMap<NormVec, Bytes>>>,
 }
 
 impl Clone for Vector {
@@ -704,6 +707,12 @@ impl Db {
 
     fn estimate_entry(key: &Bytes, v: &Value) -> u64 {
         key.len() as u64 + Self::estimate_value(v) + Self::ENTRY_OVERHEAD
+    }
+
+    /// Estimated bytes of one key (value + key + per-entry overhead).
+    /// Public for MEMORY USAGE.
+    pub fn estimate_entry_bytes(&self, key: &[u8], v: &Value) -> u64 {
+        Self::estimate_entry(&Bytes::copy_from_slice(key), v)
     }
 
     /// Account a brand-new or replacing insert (call with the OLD value, if any).
@@ -2495,11 +2504,11 @@ impl Db {
                 pts.push(NormVec(Self::normalize(e)));
                 vals.push(m.clone());
             }
-            vec.hnsw = Some(
+            vec.hnsw = Some(Box::new(
                 instant_distance::Hnsw::<NormVec>::builder()
                     .ef_search(HNSW_EF)
                     .build(pts, vals),
-            );
+            ));
         }
         let map = vec.hnsw.as_ref()?;
         let q = NormVec(Self::normalize(query));

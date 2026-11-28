@@ -6,13 +6,12 @@ members = ["daikon-protocol", "daikon-core", "daikon-persistence", "daikon-serve
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.80"
+rust-version = "1.86"
 
 [workspace.dependencies]
 bytes = { version = "1", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
 dashmap = "6"
-ahash = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

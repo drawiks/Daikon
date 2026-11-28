@@ -343,11 +343,21 @@ impl App {
             match res {
                 Ok(Ok(stats)) => {
                     app.last_save.store(now_unix(), Ordering::Relaxed);
-                    app.dirty
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
-                            Some(d.saturating_sub(dirty_at_start))
-                        })
-                        .ok();
+                    // Manual CAS: fetch_update is deprecated on new rustc
+                    // and try_update is above our MSRV.
+                    let mut cur = app.dirty.load(Ordering::SeqCst);
+                    loop {
+                        let next = cur.saturating_sub(dirty_at_start);
+                        match app.dirty.compare_exchange(
+                            cur,
+                            next,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
                     tracing::info!(keys = stats.keys, bytes = stats.bytes, "BGSAVE complete");
                 }
                 Ok(Err(e)) => tracing::error!(%e, "BGSAVE failed"),

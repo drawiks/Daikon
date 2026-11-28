@@ -10,6 +10,7 @@ pub mod commands;
 pub mod config;
 pub mod connection;
 pub mod dispatch;
+pub mod memory;
 pub mod pubsub;
 pub mod scripting;
 pub mod session;

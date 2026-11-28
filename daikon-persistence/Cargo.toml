@@ -4,6 +4,7 @@ description = "RDB snapshots and AOF journal for Daikon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 daikon-protocol = { path = "../daikon-protocol" }

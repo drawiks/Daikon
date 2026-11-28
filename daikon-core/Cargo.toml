@@ -4,15 +4,18 @@ description = "Sharded in-memory storage engine for Daikon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 bytes.workspace = true
 dashmap.workspace = true
-ahash.workspace = true
 ordered-float.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bincode.workspace = true
-tracing.workspace = true
 thiserror.workspace = true
 instant-distance.workspace = true
+
+[dev-dependencies]
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
+tikv-jemallocator.workspace = true
