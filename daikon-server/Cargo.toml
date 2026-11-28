@@ -4,7 +4,6 @@ description = "Daikon server: RESP server over sharded in-memory storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
 
 [[bin]]
 name = "daikon-server"

@@ -4,7 +4,6 @@ description = "Sharded in-memory storage engine for Daikon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
 
 [dependencies]
 bytes.workspace = true

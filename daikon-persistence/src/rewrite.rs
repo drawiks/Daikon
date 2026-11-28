@@ -240,11 +240,9 @@ mod tests {
                 _ => String::new(),
             })
             .collect();
-        assert!(names.contains(&"SET".to_string()));
-        assert!(names.contains(&"RPUSH".to_string()));
-        assert!(names.contains(&"ZADD".to_string()));
-        assert!(names.contains(&"XADD".to_string()));
-        assert!(names.contains(&"PEXPIREAT".to_string()));
+        for cmd in ["SET", "RPUSH", "ZADD", "XADD", "PEXPIREAT"] {
+            assert!(names.iter().any(|n| n == cmd), "missing {cmd}");
+        }
         // All frames complete: no torn tail in our own output.
         assert_eq!(p.buffer_mut().len(), 0);
     }
