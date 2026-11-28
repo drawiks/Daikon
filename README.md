@@ -1,5 +1,7 @@
 # Daikon
 
+[![CI](https://github.com/drawiks/Daikon/actions/workflows/ci.yml/badge.svg)](https://github.com/drawiks/Daikon/actions/workflows/ci.yml)
+
 High-performance Redis-compatible in-memory key-value store written in Rust.
 
 ## Status (Phase 6 — Unique Features)
@@ -71,6 +73,36 @@ LRANGE scales with reply bytes (per-element rate rises 7.9M → 12.5M els/s and
 plateaus) — at parity with Valkey 8.1 on the same hardware (within ±5%).
 The single-threaded benchmark client saturates its own core parsing large
 replies; two parallel clients double total throughput.
+
+## CI
+
+Every push/PR runs 12 jobs (`.github/workflows/ci.yml`); all data lands in the
+run's job summary and as artifacts:
+
+| Job | What it produces |
+|---|---|
+| `fmt`, `clippy`, `doc` | `rustfmt --check`, `-D warnings` lints, rustdoc `-D warnings` |
+| `test` (stable + MSRV 1.88) | unit, integration, proptest (256 cases/property), concurrency stress |
+| `coverage` | line coverage % + `coverage-lcov` artifact (currently ~81%) |
+| `build` | release binary artifact reused by the data jobs |
+| `bench` | Daikon vs Valkey rps / p99 / ratio tables, plain and pipelined (`-P 16`), JSON artifact |
+| `memory` | RSS per key vs Valkey for strings, 100-byte strings, hashes, lists, sets |
+| `differential` | 163-command corpus compared byte-exactly against Valkey 8.1 (built from source, cached) |
+| `size` | binary size + `cargo-bloat` top crates |
+| `audit` | RustSec advisories (`cargo audit`) |
+| `docker` | image build + `AUTH`/`PING` smoke test |
+
+Nightly (`.github/workflows/nightly.yml`): `cargo-fuzz` targets (`fuzz_parse`,
+`fuzz_rdb`, `fuzz_aof`, 10 min each, crash artifacts), the whole test suite
+under AddressSanitizer, and 3-iteration benchmark medians kept as 90-day
+artifacts. The first nightly run found a real DoS: RESP3 null `_` parsed
+without consuming bytes, so `%<huge>\r\n_` looped forever — see
+`resp3_null_consumes_and_cannot_stall`.
+
+Benchmarks are ratios against Valkey measured in the same job, on the same
+runner: absolute rps varies with runner load (57K–130K observed), the ratio
+stays in the 0.7–1.0 range. Run `scripts/bench-suite.sh` locally for your own
+numbers.
 
 ## Run
 
