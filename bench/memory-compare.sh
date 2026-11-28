@@ -144,5 +144,18 @@ if [[ ! -x "$DBIN" ]]; then
 fi
 
 printf '%-10s %10s %14s %12s %12s %8s\n' \
-  scenario keys "valkey RSS" "daikon RSS" "daikon model" "ratio"
-for sc in "${scenarios[@]}"; do run_scenario "$sc"; done
+  scenario keys "valkey RSS" "daikon RSS" "daikon model" "ratio" | tee "$WORK/table.txt"
+for sc in "${scenarios[@]}"; do run_scenario "$sc" | tee -a "$WORK/table.txt"; done
+
+# Optional CI outputs: a CSV artifact and a job-summary block.
+CSV="${MEMCMP_CSV:-}"
+[[ -n "$CSV" ]] && cp "$WORK/table.txt" "$CSV"
+if [[ -n "$MEMCMP_SUMMARY" ]]; then
+  {
+    echo "## Memory: RSS per key, Daikon vs Valkey"
+    echo
+    echo '```text'
+    cat "$WORK/table.txt"
+    echo '```'
+  } >> "$MEMCMP_SUMMARY"
+fi
